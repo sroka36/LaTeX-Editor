@@ -1,0 +1,2540 @@
+// TeX 조판기 — native Windows LaTeX editor
+// Win32 + Scintilla editor with document tabs, latexmk compile, Ghostscript-rendered PDF preview, SyncTeX.
+
+#include "util.h"
+#include "process.h"
+#include "logparse.h"
+#include "editor.h"
+#include "pdfview.h"
+#include "tabbar.h"
+#include "theme.h"
+#include "resource.h"
+
+#include <commctrl.h>
+#include <commdlg.h>
+#include <dwmapi.h>
+#include <uxtheme.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <algorithm>
+#include <map>
+#include <regex>
+#include <set>
+namespace Gdiplus {
+using std::max;
+using std::min;
+}
+#include <objidl.h>
+#include <gdiplus.h>
+
+static const wchar_t* kAppName = L"TeX 조판기";
+static const wchar_t* kMainClass = L"TeXJopanMain";
+static const UINT WM_APP_COMPILED = WM_APP + 1;
+static const UINT_PTR TIMER_AUTO = 1, TIMER_OUTLINE = 2;
+static const wchar_t CUR = 0x2038;
+
+enum {
+    IDC_EDITOR = 100, IDC_PDF, IDC_FILES, IDC_OUTLINE, IDC_ISSUES, IDC_STATUS, IDC_COMPILE, IDC_ENGINE, IDC_MAIN,
+    IDC_AUTO, IDC_BOLD, IDC_ITALIC, IDC_MATH, IDC_INSERT, IDC_ZOOMOUT, IDC_ZOOMIN, IDC_FIT, IDC_SYNC, IDC_OPENPDF,
+    IDC_LBL_FILES, IDC_LBL_OUTLINE, IDC_LBL_ZOOM, IDC_LBL_MAIN, IDC_LBL_ENGINE, IDC_TABS, IDC_NEWFILE,
+
+    ID_FILE_NEW = 1000, ID_FILE_OPENFOLDER, ID_FILE_SAVE, ID_FILE_ADDIMAGE, ID_FILE_REFRESH, ID_FILE_EXPLORER,
+    ID_FILE_EXIT, ID_FILE_CLOSETAB, ID_TAB_NEXT, ID_TAB_PREV,
+    ID_EDIT_UNDO = 1020, ID_EDIT_REDO, ID_EDIT_CUT, ID_EDIT_COPY, ID_EDIT_PASTE, ID_EDIT_SELALL, ID_EDIT_FIND,
+    ID_EDIT_FINDNEXT, ID_EDIT_FINDPREV, ID_EDIT_REPLACE, ID_EDIT_COMMENT, ID_EDIT_COMPLETE, ID_EDIT_FOLDALL, ID_EDIT_UNFOLDALL,
+    ID_FMT_BOLD = 1040, ID_FMT_ITALIC, ID_FMT_MATH,
+    ID_SNIP_BASE = 1100,
+    ID_BUILD_COMPILE = 1200, ID_BUILD_XE, ID_BUILD_LUA, ID_BUILD_PDF, ID_BUILD_AUTO, ID_BUILD_CLEAN, ID_BUILD_LOG,
+    ID_VIEW_SYNC = 1300, ID_VIEW_ZOOMIN, ID_VIEW_ZOOMOUT, ID_VIEW_FIT, ID_VIEW_ISSUES, ID_VIEW_OPENPDF, ID_VIEW_ANNOT,
+    ID_HELP_KEYS = 1400, ID_HELP_ABOUT,
+};
+
+struct Snippet {
+    const wchar_t* label;
+    const wchar_t* tpl;
+};
+// "{SEL}" = current selection, U+2038 = caret position afterwards
+static const Snippet kSnippets[] = {
+    {L"절\t\\section", L"\\section{{SEL}\u2038}\n"},
+    {L"소절\t\\subsection", L"\\subsection{{SEL}\u2038}\n"},
+    {L"번호 붙은 수식\tequation", L"\\begin{equation}\n  {SEL}\u2038\n  \\label{eq:}\n\\end{equation}"},
+    {L"정렬 수식\talign", L"\\begin{align}\n  {SEL}\u2038 &=  \\\\\n    &= \n\\end{align}"},
+    {L"글머리표 목록\titemize", L"\\begin{itemize}\n  \\item {SEL}\u2038\n  \\item \n\\end{itemize}"},
+    {L"번호 목록\tenumerate", L"\\begin{enumerate}\n  \\item {SEL}\u2038\n  \\item \n\\end{enumerate}"},
+    {L"그림\tfigure",
+     L"\\begin{figure}[htbp]\n  \\centering\n  \\includegraphics[width=0.8\\linewidth]{\u2038{SEL}}\n  \\caption{}\n  "
+     L"\\label{fig:}\n\\end{figure}"},
+    {L"표\ttable (booktabs)",
+     L"\\begin{table}[htbp]\n  \\centering\n  \\caption{\u2038}\n  \\label{tab:}\n  \\begin{tabular}{lcr}\n    "
+     L"\\toprule\n    항목 & 값 & 비고 \\\\\n    \\midrule\n    {SEL} &  &  \\\\\n    \\bottomrule\n  "
+     L"\\end{tabular}\n\\end{table}"},
+    {L"각주\t\\footnote", L"\\footnote{{SEL}\u2038}"},
+    {L"쪽 나눔\t\\newpage", L"\\newpage\n\u2038"},
+};
+
+struct FileEntry {
+    std::wstring rel;
+    bool text = false;
+    bool root = false;
+};
+
+struct Buffer {
+    std::wstring text;  // '\n' line endings; stale while the buffer is open in the editor
+    bool bom = false, crlf = false, dirty = false;
+    void* doc = nullptr;           // Scintilla document while the file has a tab (keeps undo history)
+    bool needSavePoint = false;    // saved while not shown: move the document's save point when shown
+    Editor::ViewState view;        // caret / scroll position to restore when switching back
+};
+
+struct CompileJob {
+    HWND hwnd;
+    std::wstring latexmk, args, dir, log, pdf;
+    std::wstring target;  // workspace-relative document being compiled
+    ProcResult r;
+    std::string logBytes;
+    bool pdfExists = false;
+};
+
+// ------------------------------------------------------------------ application state
+
+struct App {
+    HINSTANCE inst = nullptr;
+    HWND hwnd = nullptr;
+    HWND status = nullptr, files = nullptr, outline = nullptr, issues = nullptr;
+    HWND btnCompile = nullptr, cbEngine = nullptr, cbMain = nullptr, chkAuto = nullptr;
+    HWND btnBold = nullptr, btnItalic = nullptr, btnMath = nullptr, btnInsert = nullptr;
+    HWND btnZoomOut = nullptr, btnZoomIn = nullptr, btnFit = nullptr, btnSync = nullptr, btnOpenPdf = nullptr;
+    HWND lblFiles = nullptr, lblOutline = nullptr, lblZoom = nullptr, lblMain = nullptr, lblEngine = nullptr;
+    HWND btnNewFile = nullptr;
+    HMENU menu = nullptr, snippetMenu = nullptr;
+    HACCEL accel = nullptr;
+    HFONT uiFont = nullptr, headerFont = nullptr, boldFont = nullptr, italicFont = nullptr;
+    HBRUSH brChrome = nullptr, brSidebar = nullptr, brStrip = nullptr;
+    HIMAGELIST treeImages = nullptr;
+    HWND hotButton = nullptr;
+    std::vector<int> toolbarSeps;  // x positions of separators in the toolbar
+    RECT sideRect = {}, pdfBarRect = {};
+    int toolbarH = 0;
+    int dpi = 96;
+    Editor editor;
+    PdfView pdf;
+    TabBar tabs;
+
+    std::wstring settingsPath;
+    std::wstring workspace;
+    std::vector<FileEntry> fileList;
+    std::vector<HTREEITEM> fileItems;          // tree item per fileList entry
+    std::vector<std::wstring> folderPaths;     // tree folders (lParam = -1 - index)
+    std::set<std::wstring> collapsedFolders;
+    bool treeBusy = false;                     // ignore selection notifications we cause
+    std::map<std::wstring, Buffer> buffers;
+    std::wstring current, mainRel;
+    int engine = 0;  // 0 xelatex, 1 lualatex, 2 pdflatex
+    bool autoCompile = false;
+    bool compiling = false, pendingCompile = false;
+    std::vector<Issue> issueList;
+    std::vector<int> outlineLines;
+    bool showIssues = true;
+    int pdfW96 = 520;  // PDF pane width at 96 dpi
+    int sideW96 = 200;
+    bool dragging = false;
+    RECT splitter = {};
+
+    std::wstring latexmk, synctex, gs;
+
+    HWND findDlg = nullptr;
+} g;
+
+static int S(int v) { return MulDiv(v, g.dpi, 96); }
+
+static void SetStatusPart(int part, const std::wstring& text) {
+    SendMessageW(g.status, SB_SETTEXTW, part | SBT_NOBORDERS, (LPARAM)text.c_str());
+}
+static void SetStatus(const std::wstring& text) { SetStatusPart(0, L"  " + text); }
+
+// ------------------------------------------------------------------ settings
+
+static std::wstring IniGet(const wchar_t* key, const wchar_t* def) {
+    wchar_t buf[2048];
+    GetPrivateProfileStringW(L"app", key, def, buf, 2048, g.settingsPath.c_str());
+    return buf;
+}
+static int IniGetInt(const wchar_t* key, int def) {
+    return GetPrivateProfileIntW(L"app", key, def, g.settingsPath.c_str());
+}
+static void IniSet(const wchar_t* key, const std::wstring& v) {
+    WritePrivateProfileStringW(L"app", key, v.c_str(), g.settingsPath.c_str());
+}
+
+// ------------------------------------------------------------------ helpers
+
+static bool IsTextExt(const std::wstring& e) {
+    static const wchar_t* exts[] = {L"tex", L"bib", L"sty", L"cls", L"bst", L"txt", L"md", L"ltx", L"dtx"};
+    for (auto x : exts)
+        if (e == x) return true;
+    return false;
+}
+static bool IsAssetExt(const std::wstring& e) {
+    static const wchar_t* exts[] = {L"png", L"jpg", L"jpeg", L"pdf", L"eps", L"svg", L"gif"};
+    for (auto x : exts)
+        if (e == x) return true;
+    return false;
+}
+
+static std::wstring AbsOf(const std::wstring& rel) { return JoinPath(g.workspace, ToNative(rel)); }
+
+static std::wstring MainDirRel() { return g.mainRel.empty() ? std::wstring() : DirName(g.mainRel); }
+
+static std::wstring MainBuildDir() { return JoinPath(DirName(AbsOf(g.mainRel)), L".build"); }
+
+static std::wstring MainPdf() {
+    std::wstring base = BaseName(g.mainRel);
+    base = base.substr(0, base.find_last_of(L'.'));
+    return JoinPath(MainBuildDir(), base + L".pdf");
+}
+static std::wstring MainLog() {
+    std::wstring base = BaseName(g.mainRel);
+    base = base.substr(0, base.find_last_of(L'.'));
+    return JoinPath(MainBuildDir(), base + L".log");
+}
+
+static std::wstring BufferText(const std::wstring& rel) {
+    if (rel == g.current) return g.editor.GetText();
+    auto it = g.buffers.find(rel);
+    return it == g.buffers.end() ? std::wstring() : it->second.text;
+}
+
+static bool AnyDirty() {
+    for (auto& kv : g.buffers)
+        if (kv.second.dirty) return true;
+    return false;
+}
+
+static void UpdateTitle() {
+    std::wstring t;
+    if (!g.current.empty()) {
+        t = g.current;
+        auto it = g.buffers.find(g.current);
+        if (it != g.buffers.end() && it->second.dirty) t += L" ●";
+        t += L" — ";
+    }
+    t += kAppName;
+    if (!g.workspace.empty()) t += L"  [" + g.workspace + L"]";
+    SetWindowTextW(g.hwnd, t.c_str());
+}
+
+// ------------------------------------------------------------------ workspace / files
+
+static void ScanDir(const std::wstring& dir, std::vector<FileEntry>& out) {
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(JoinPath(dir, L"*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    std::vector<std::wstring> subdirs;
+    do {
+        std::wstring name = fd.cFileName;
+        if (name == L"." || name == L"..") continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (name[0] != L'.' && !(fd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN)) subdirs.push_back(name);
+            continue;
+        }
+        std::wstring full = JoinPath(dir, name);
+        std::wstring ext = ExtOf(name);
+        if (!IsTextExt(ext) && !IsAssetExt(ext)) continue;
+        FileEntry e;
+        e.rel = RelativeTo(full, g.workspace);
+        e.text = IsTextExt(ext);
+        out.push_back(e);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    std::sort(subdirs.begin(), subdirs.end());
+    for (auto& s : subdirs) ScanDir(JoinPath(dir, s), out);
+}
+
+static bool HasDocumentClass(const std::wstring& text) {
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t e = text.find(L'\n', pos);
+        if (e == std::wstring::npos) e = text.size();
+        size_t i = pos;
+        while (i < e && (text[i] == L' ' || text[i] == L'\t')) i++;
+        if (text.compare(i, 14, L"\\documentclass") == 0) return true;
+        pos = e + 1;
+    }
+    return false;
+}
+
+// ---- file tree ----
+
+enum { ICON_FOLDER, ICON_FOLDER_OPEN, ICON_TEX, ICON_BIB, ICON_STY, ICON_IMAGE, ICON_PDF, ICON_OTHER, ICON_COUNT };
+
+static int IconFor(const std::wstring& rel) {
+    std::wstring e = ExtOf(rel);
+    if (e == L"tex" || e == L"ltx") return ICON_TEX;
+    if (e == L"bib" || e == L"bst") return ICON_BIB;
+    if (e == L"sty" || e == L"cls" || e == L"dtx") return ICON_STY;
+    if (e == L"pdf") return ICON_PDF;
+    if (e == L"png" || e == L"jpg" || e == L"jpeg" || e == L"gif" || e == L"svg" || e == L"eps") return ICON_IMAGE;
+    return ICON_OTHER;
+}
+
+// Renders icon-font glyphs into a 32-bit alpha image list (crisp at any DPI, tinted per file type).
+static HIMAGELIST BuildIconList(int size) {
+    struct Glyph { wchar_t ch; COLORREF color; };
+    const Glyph glyphs[ICON_COUNT] = {
+        {0xE8B7, theme::IconFolder}, {0xE838, theme::IconFolder}, {0xE8A5, theme::IconTex}, {0xE8F1, theme::IconBib},
+        {0xE943, theme::IconSty},    {0xEB9F, theme::IconImage},  {0xEA90, theme::IconPdf}, {0xE8A5, theme::IconOther},
+    };
+    HIMAGELIST il = ImageList_Create(size, size, ILC_COLOR32, ICON_COUNT, 0);
+    HDC screen = GetDC(nullptr);
+    HDC dc = CreateCompatibleDC(screen);
+    ReleaseDC(nullptr, screen);
+    int fh = -size * 15 / 16;
+    HFONT font = CreateFontW(fh, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0,
+                             L"Segoe Fluent Icons");
+    HGDIOBJ oldFont = SelectObject(dc, font);
+    wchar_t face[LF_FACESIZE] = L"";
+    GetTextFaceW(dc, LF_FACESIZE, face);
+    if (wcscmp(face, L"Segoe Fluent Icons") != 0) {
+        SelectObject(dc, oldFont);
+        DeleteObject(font);
+        font = CreateFontW(fh, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0,
+                           L"Segoe MDL2 Assets");
+        oldFont = SelectObject(dc, font);
+    }
+    for (const Glyph& gl : glyphs) {
+        BITMAPINFO bi = {};
+        bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+        bi.bmiHeader.biWidth = size;
+        bi.bmiHeader.biHeight = -size;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        void* bits = nullptr;
+        HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        HGDIOBJ oldBmp = SelectObject(dc, bmp);
+        RECT r = {0, 0, size, size};
+        FillRect(dc, &r, (HBRUSH)GetStockObject(BLACK_BRUSH));
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(255, 255, 255));
+        DrawTextW(dc, &gl.ch, 1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        GdiFlush();
+        // white-on-black coverage -> premultiplied, tinted ARGB
+        BYTE* p = (BYTE*)bits;
+        for (int i = 0; i < size * size; i++, p += 4) {
+            BYTE a = std::max(p[0], std::max(p[1], p[2]));
+            p[0] = (BYTE)(GetBValue(gl.color) * a / 255);
+            p[1] = (BYTE)(GetGValue(gl.color) * a / 255);
+            p[2] = (BYTE)(GetRValue(gl.color) * a / 255);
+            p[3] = a;
+        }
+        SelectObject(dc, oldBmp);
+        ImageList_Add(il, bmp, nullptr);
+        DeleteObject(bmp);
+    }
+    SelectObject(dc, oldFont);
+    DeleteObject(font);
+    DeleteDC(dc);
+    return il;
+}
+
+static std::wstring TreeLabel(const FileEntry& f) {
+    std::wstring label = BaseName(f.rel);
+    auto it = g.buffers.find(f.rel);
+    if (it != g.buffers.end() && it->second.dirty) label += L"  ●";
+    return label;
+}
+
+// Updates labels (dirty dot), the compile-target highlight and the selection without rebuilding.
+static void RefreshFileListBox() {
+    if (!g.files) return;
+    g.treeBusy = true;
+    HTREEITEM sel = nullptr;
+    for (size_t i = 0; i < g.fileList.size() && i < g.fileItems.size(); i++) {
+        const FileEntry& f = g.fileList[i];
+        std::wstring label = TreeLabel(f);
+        TVITEMW it = {};
+        it.mask = TVIF_TEXT | TVIF_STATE;
+        it.hItem = g.fileItems[i];
+        it.pszText = (LPWSTR)label.c_str();
+        it.stateMask = TVIS_BOLD;
+        it.state = f.rel == g.mainRel ? TVIS_BOLD : 0;
+        TreeView_SetItem(g.files, &it);
+        if (f.rel == g.current) sel = g.fileItems[i];
+    }
+    if (sel && TreeView_GetSelection(g.files) != sel) {
+        TreeView_SelectItem(g.files, sel);
+        TreeView_EnsureVisible(g.files, sel);
+    } else if (!sel) {
+        TreeView_SelectItem(g.files, nullptr);
+    }
+    InvalidateRect(g.files, nullptr, FALSE);
+    g.treeBusy = false;
+}
+
+// Rebuilds the tree from g.fileList: folders first, then files, each alphabetically.
+static void BuildFileTree() {
+    if (!g.files) return;
+    g.treeBusy = true;
+    SendMessageW(g.files, WM_SETREDRAW, FALSE, 0);
+    TreeView_DeleteAllItems(g.files);
+    g.fileItems.assign(g.fileList.size(), nullptr);
+    g.folderPaths.clear();
+
+    std::set<std::wstring> folderSet;
+    for (auto& f : g.fileList) {
+        std::wstring d = DirName(f.rel);
+        while (!d.empty()) {
+            folderSet.insert(d);
+            d = DirName(d);
+        }
+    }
+    std::map<std::wstring, HTREEITEM> folderItems;
+    folderItems[L""] = TVI_ROOT;
+    for (auto& path : folderSet) {  // std::set order puts parents before children
+        std::wstring label = BaseName(path);
+        TVINSERTSTRUCTW ins = {};
+        ins.hParent = folderItems[DirName(path)];
+        ins.hInsertAfter = TVI_SORT;
+        ins.itemex.mask = TVIF_TEXT | TVIF_IMAGE | TVIF_SELECTEDIMAGE | TVIF_PARAM | TVIF_EXPANDEDIMAGE;
+        ins.itemex.pszText = (LPWSTR)label.c_str();
+        ins.itemex.iImage = ins.itemex.iSelectedImage = ICON_FOLDER;
+        ins.itemex.iExpandedImage = ICON_FOLDER_OPEN;
+        ins.itemex.lParam = -1 - (LPARAM)g.folderPaths.size();
+        g.folderPaths.push_back(path);
+        folderItems[path] = TreeView_InsertItem(g.files, &ins);
+    }
+    std::vector<size_t> order(g.fileList.size());
+    for (size_t i = 0; i < order.size(); i++) order[i] = i;
+    std::sort(order.begin(), order.end(), [](size_t a, size_t b) {
+        return Lower(BaseName(g.fileList[a].rel)) < Lower(BaseName(g.fileList[b].rel));
+    });
+    for (size_t i : order) {
+        const FileEntry& f = g.fileList[i];
+        std::wstring label = TreeLabel(f);
+        TVINSERTSTRUCTW ins = {};
+        ins.hParent = folderItems[DirName(f.rel)];
+        ins.hInsertAfter = TVI_LAST;
+        ins.item.mask = TVIF_TEXT | TVIF_IMAGE | TVIF_SELECTEDIMAGE | TVIF_PARAM;
+        ins.item.pszText = (LPWSTR)label.c_str();
+        ins.item.iImage = ins.item.iSelectedImage = IconFor(f.rel);
+        ins.item.lParam = (LPARAM)i;
+        g.fileItems[i] = TreeView_InsertItem(g.files, &ins);
+    }
+    for (auto& kv : folderItems)
+        if (!kv.first.empty() && !g.collapsedFolders.count(kv.first)) TreeView_Expand(g.files, kv.second, TVE_EXPAND);
+    SendMessageW(g.files, WM_SETREDRAW, TRUE, 0);
+    g.treeBusy = false;
+    RefreshFileListBox();
+}
+
+static void RefreshMainCombo() {
+    SendMessageW(g.cbMain, CB_RESETCONTENT, 0, 0);
+    int sel = -1, n = 0;
+    for (auto& f : g.fileList) {
+        if (!f.root) continue;
+        SendMessageW(g.cbMain, CB_ADDSTRING, 0, (LPARAM)f.rel.c_str());
+        if (f.rel == g.mainRel) sel = n;
+        n++;
+    }
+    SendMessageW(g.cbMain, CB_SETCURSEL, sel, 0);
+    EnableWindow(g.cbMain, n > 0);
+}
+
+static void LoadFiles() {
+    std::vector<FileEntry> list;
+    ScanDir(g.workspace, list);
+    for (auto& f : list) {
+        if (!f.text) continue;
+        auto it = g.buffers.find(f.rel);
+        if (it == g.buffers.end()) {
+            TextFile tf;
+            Buffer b;
+            if (LoadTextFile(AbsOf(f.rel), tf)) {
+                b.text = tf.text;
+                b.bom = tf.bom;
+                b.crlf = tf.crlf;
+            }
+            it = g.buffers.emplace(f.rel, b).first;
+        }
+        if (ExtOf(f.rel) == L"tex") f.root = HasDocumentClass(BufferText(f.rel));
+    }
+    g.fileList = list;
+    bool mainOk = false;
+    std::wstring firstRoot;
+    for (auto& f : g.fileList) {
+        if (!f.root) continue;
+        if (firstRoot.empty() || f.rel == L"main.tex") firstRoot = f.rel;
+        if (f.rel == g.mainRel) mainOk = true;
+    }
+    if (!mainOk) g.mainRel = firstRoot;
+    BuildFileTree();
+    RefreshMainCombo();
+}
+
+// ------------------------------------------------------------------ outline
+
+static void RefreshOutline() {
+    static const std::wregex re(
+        LR"(\\(part|chapter|section|subsection|subsubsection|paragraph)\*?\s*(?:\[[^\]]*\])?\{([^}]*)\})");
+    SendMessageW(g.outline, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(g.outline, LB_RESETCONTENT, 0, 0);
+    g.outlineLines.clear();
+    if (!g.current.empty() && ExtOf(g.current) == L"tex") {
+        std::wstring text = g.editor.GetText();
+        size_t pos = 0;
+        int line = 1;
+        while (pos <= text.size()) {
+            size_t e = text.find(L'\n', pos);
+            if (e == std::wstring::npos) e = text.size();
+            std::wstring l = text.substr(pos, e - pos);
+            size_t pct = l.find(L'%');
+            while (pct != std::wstring::npos && pct > 0 && l[pct - 1] == L'\\') pct = l.find(L'%', pct + 1);
+            if (pct != std::wstring::npos) l = l.substr(0, pct);
+            std::wsmatch m;
+            if (std::regex_search(l, m, re)) {
+                std::wstring kind = m[1].str();
+                int level = kind == L"part" || kind == L"chapter" ? 0
+                            : kind == L"section"                  ? 1
+                            : kind == L"subsection"               ? 2
+                            : kind == L"subsubsection"            ? 3
+                                                                  : 4;
+                std::wstring title = m[2].str();
+                if (title.empty()) title = L"(제목 없음)";
+                std::wstring item = std::wstring(level * 3, L' ') + title;
+                SendMessageW(g.outline, LB_ADDSTRING, 0, (LPARAM)item.c_str());
+                g.outlineLines.push_back(line);
+            }
+            pos = e + 1;
+            line++;
+        }
+    }
+    if (g.outlineLines.empty()) SendMessageW(g.outline, LB_ADDSTRING, 0, (LPARAM)L"   (절 제목 없음)");
+    SendMessageW(g.outline, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(g.outline, nullptr, TRUE);
+}
+
+// ------------------------------------------------------------------ issues
+
+static void ApplyIssueMarksToEditor() {
+    std::map<int, Editor::LineIssue> lines;
+    for (auto& it : g.issueList) {
+        if (it.line <= 0 || it.file != g.current || it.type == IssueType::BadBox) continue;
+        int t = it.type == IssueType::Error ? 0 : 1;
+        auto f = lines.find(it.line);
+        if (f == lines.end()) {
+            lines[it.line] = {t, it.message};
+        } else {
+            f->second.type = std::min(f->second.type, t);
+            f->second.message += L"\n" + it.message;
+        }
+    }
+    g.editor.SetIssues(lines);
+}
+
+static void RefreshIssueList() {
+    ListView_DeleteAllItems(g.issues);
+    static const wchar_t* names[] = {L"오류", L"경고", L"조판"};
+    int idx = 0;
+    for (size_t i = 0; i < g.issueList.size(); i++) {
+        const Issue& it = g.issueList[i];
+        LVITEMW item = {};
+        item.mask = LVIF_TEXT | LVIF_PARAM;
+        item.iItem = idx;
+        item.pszText = (LPWSTR)names[(int)it.type];
+        item.lParam = (LPARAM)i;
+        ListView_InsertItem(g.issues, &item);
+        std::wstring loc = it.file.empty() ? std::wstring() : BaseName(it.file);
+        if (it.line > 0) loc += (loc.empty() ? L"" : L":") + std::to_wstring(it.line);
+        ListView_SetItemText(g.issues, idx, 1, (LPWSTR)loc.c_str());
+        std::wstring msg = it.message;
+        if (!it.detail.empty()) msg += L"   " + ReplaceAll(it.detail, L"\n", L"  ⏎ ");
+        ListView_SetItemText(g.issues, idx, 2, (LPWSTR)msg.c_str());
+        idx++;
+    }
+}
+
+// ------------------------------------------------------------------ open / save
+
+// ---- compile target: follows the active tab ----
+
+// The document that should be compiled when `rel` is the active file:
+//  1. rel itself if it is a complete document (\documentclass)
+//  2. the file named by a "% !TEX root = ..." magic comment near the top
+//  3. "" = no opinion (keep the current target, e.g. for .bib files)
+static std::wstring ResolveTarget(const std::wstring& rel) {
+    if (rel.empty() || ExtOf(rel) != L"tex") return L"";
+    std::wstring text = BufferText(rel);
+    if (HasDocumentClass(text)) return rel;
+    static const std::wregex magic(LR"(^\s*%\s*!\s*TEX\s+root\s*=\s*(.+?)\s*$)", std::regex::icase);
+    size_t pos = 0;
+    for (int n = 0; n < 30 && pos < text.size(); n++) {
+        size_t e = text.find(L'\n', pos);
+        if (e == std::wstring::npos) e = text.size();
+        std::wstring line = text.substr(pos, e - pos);
+        std::wsmatch m;
+        if (std::regex_match(line, m, magic)) {
+            std::wstring target = NormJoinRel(DirName(rel), m[1].str());
+            if (g.buffers.count(target)) return target;
+            return L"";
+        }
+        pos = e + 1;
+    }
+    return L"";
+}
+
+// Makes `rel` the compile target and shows its last build (PDF + log issues).
+static void SetCompileTarget(const std::wstring& rel) {
+    if (rel.empty() || rel == g.mainRel) return;
+    g.mainRel = rel;
+    for (auto& f : g.fileList)  // \documentclass may have been typed but not saved yet
+        if (ExtOf(f.rel) == L"tex") f.root = HasDocumentClass(BufferText(f.rel));
+    RefreshMainCombo();
+    RefreshFileListBox();
+    g.pdf.Clear();
+    g.issueList.clear();
+    if (FileExists(MainPdf())) g.pdf.Load(MainPdf());
+    std::string log;
+    if (ReadFileBytes(MainLog(), log)) g.issueList = ParseLatexLog(Utf8ToWide(log), MainDirRel());
+    RefreshIssueList();
+    ApplyIssueMarksToEditor();
+}
+
+// Remember the text and caret/scroll of the file currently in the editor.
+static void StashCurrent() {
+    if (g.current.empty()) return;
+    auto cur = g.buffers.find(g.current);
+    if (cur == g.buffers.end()) return;
+    cur->second.text = g.editor.GetText();
+    cur->second.view = g.editor.GetViewState();
+}
+
+static void ReleaseDoc(const std::wstring& rel) {
+    auto it = g.buffers.find(rel);
+    if (it == g.buffers.end() || !it->second.doc) return;
+    g.editor.ReleaseDocument(it->second.doc);
+    it->second.doc = nullptr;
+    it->second.view = Editor::ViewState();
+}
+
+// Opens a file in a tab. pin=false opens a VS Code-style preview tab, which is
+// reused by the next preview open unless it was edited or pinned.
+static void OpenFile(std::wstring rel, int line = 0, bool pin = false) {
+    auto it = g.buffers.find(rel);
+    if (it == g.buffers.end()) return;
+    std::wstring releaseAfter;
+    int ti = g.tabs.Find(rel);
+    if (ti < 0) {
+        int pv = g.tabs.PreviewIndex();
+        if (!pin && pv >= 0 && !g.buffers[g.tabs.At(pv).rel].dirty) {
+            releaseAfter = g.tabs.At(pv).rel;
+            g.tabs.Replace(pv, rel, true);
+            ti = pv;
+        } else {
+            ti = g.tabs.Add(rel, !pin);
+        }
+    } else if (pin) {
+        g.tabs.Pin(ti);
+    }
+    g.tabs.SetActive(ti);
+    if (g.current != rel) {
+        StashCurrent();
+        g.current = rel;
+        it->second.doc = g.editor.ShowDocument(it->second.doc, it->second.text);
+        g.editor.SetViewState(it->second.view);
+        if (it->second.needSavePoint) {
+            g.editor.MarkSaved();
+            it->second.needSavePoint = false;
+        }
+        SetCompileTarget(ResolveTarget(rel));
+        RefreshFileListBox();
+        RefreshOutline();
+        ApplyIssueMarksToEditor();
+        UpdateTitle();
+    }
+    if (!releaseAfter.empty() && releaseAfter != rel) ReleaseDoc(releaseAfter);
+    if (line > 0) g.editor.JumpToLine(line);
+    g.editor.Focus();
+}
+
+static bool SaveBuffer(const std::wstring& rel) {
+    auto it = g.buffers.find(rel);
+    if (it == g.buffers.end()) return false;
+    Buffer& b = it->second;
+    std::wstring text = rel == g.current ? g.editor.GetText() : b.text;
+    if (!SaveTextFile(AbsOf(rel), text, b.bom, b.crlf)) {
+        MessageBoxW(g.hwnd, (L"저장하지 못했습니다:\n" + AbsOf(rel)).c_str(), kAppName, MB_ICONERROR);
+        return false;
+    }
+    b.dirty = false;
+    b.text = text;
+    g.tabs.SetDirty(rel, false);
+    if (rel == g.current) g.editor.MarkSaved();
+    else if (b.doc) b.needSavePoint = true;
+    return true;
+}
+
+static void ShowNoFile() {
+    g.current.clear();
+    g.editor.ShowEmpty();
+    RefreshFileListBox();
+    RefreshOutline();
+    UpdateTitle();
+}
+
+// Closes a tab, asking to save first when it has unsaved changes.
+static bool CloseTab(std::wstring rel) {  // by value: callers pass g.current or a tab's own string
+    int i = g.tabs.Find(rel);
+    if (i < 0) return true;
+    auto it = g.buffers.find(rel);
+    bool discard = false;
+    if (it != g.buffers.end() && it->second.dirty) {
+        g.tabs.SetActive(i);
+        if (rel != g.current) OpenFile(rel);
+        int r = MessageBoxW(g.hwnd, (L"'" + BaseName(rel) + L"'의 변경 내용을 저장할까요?\n\n저장하지 않으면 변경 내용이 사라집니다.").c_str(),
+                            kAppName, MB_YESNOCANCEL | MB_ICONWARNING);
+        if (r == IDCANCEL) return false;
+        if (r == IDYES && !SaveBuffer(rel)) return false;
+        discard = r == IDNO;
+    }
+    bool wasCurrent = rel == g.current;
+    if (wasCurrent) StashCurrent();
+    g.tabs.Remove(i);
+    if (wasCurrent) {
+        g.current.clear();
+        if (g.tabs.Active() >= 0) OpenFile(g.tabs.At(g.tabs.Active()).rel);
+        else ShowNoFile();
+    }
+    ReleaseDoc(rel);
+    if (discard && it != g.buffers.end()) {
+        TextFile tf;
+        if (LoadTextFile(AbsOf(rel), tf)) it->second.text = tf.text;
+        it->second.dirty = false;
+        RefreshFileListBox();
+        UpdateTitle();
+    }
+    return true;
+}
+
+static void CloseTabs(std::vector<std::wstring> rels) {
+    for (auto& r : rels)
+        if (!CloseTab(r)) break;
+}
+
+static void CycleTab(int delta) {
+    int n = g.tabs.Count();
+    if (n < 2) return;
+    int i = (g.tabs.Active() + delta + n) % n;
+    OpenFile(g.tabs.At(i).rel);
+}
+
+static bool SaveAll() {
+    bool ok = true;
+    int saved = 0;
+    for (auto& kv : g.buffers) {
+        if (!kv.second.dirty) continue;
+        if (SaveBuffer(kv.first)) saved++;
+        else ok = false;
+    }
+    if (saved) {
+        // \documentclass may have been added or removed
+        for (auto& f : g.fileList)
+            if (ExtOf(f.rel) == L"tex") f.root = HasDocumentClass(BufferText(f.rel));
+        RefreshFileListBox();
+        RefreshMainCombo();
+        UpdateTitle();
+    }
+    return ok;
+}
+
+static bool ConfirmDiscard() {
+    if (!AnyDirty()) return true;
+    int r = MessageBoxW(g.hwnd, L"저장하지 않은 변경 사항이 있습니다. 저장할까요?", kAppName,
+                        MB_YESNOCANCEL | MB_ICONQUESTION);
+    if (r == IDCANCEL) return false;
+    if (r == IDYES) return SaveAll();
+    return true;
+}
+
+static std::vector<std::wstring> SplitBar(const std::wstring& s) {
+    std::vector<std::wstring> out;
+    size_t start = 0;
+    while (start < s.size()) {
+        size_t e = s.find(L'|', start);
+        if (e == std::wstring::npos) e = s.size();
+        if (e > start) out.push_back(s.substr(start, e - start));
+        start = e + 1;
+    }
+    return out;
+}
+
+static void SaveTabState() {
+    std::wstring list;
+    for (int i = 0; i < g.tabs.Count(); i++) {
+        if (g.tabs.At(i).preview) continue;
+        if (!list.empty()) list += L"|";
+        list += g.tabs.At(i).rel;
+    }
+    IniSet(L"tabs", list);
+    IniSet(L"activeTab", g.current);
+}
+
+static void OpenWorkspace(const std::wstring& dir, const std::wstring& preferMain = std::wstring()) {
+    std::wstring newWs = FullPath(dir);
+    bool sameAsLast = Lower(IniGet(L"workspace", L"")) == Lower(newWs);
+    // drop the previous workspace's documents
+    g.editor.ShowEmpty();
+    for (auto& kv : g.buffers)
+        if (kv.second.doc) g.editor.ReleaseDocument(kv.second.doc);
+    g.tabs.Clear();
+    g.workspace = newWs;
+    g.buffers.clear();
+    g.current.clear();
+    g.issueList.clear();
+    g.mainRel = preferMain.empty() ? IniGet(L"main", L"main.tex") : preferMain;
+    g.pdf.Clear();
+    RefreshIssueList();
+    LoadFiles();
+    IniSet(L"workspace", g.workspace);
+
+    // Restore the tabs that were open last time (same workspace only).
+    std::wstring active;
+    if (sameAsLast) {
+        for (auto& rel : SplitBar(IniGet(L"tabs", L"")))
+            if (g.buffers.count(rel) && g.tabs.Find(rel) < 0) g.tabs.SetActive(g.tabs.Add(rel, false));
+        active = IniGet(L"activeTab", L"");
+    }
+    if (!active.empty() && g.tabs.Find(active) < 0) active.clear();
+    if (active.empty() && g.tabs.Count() > 0) active = g.tabs.At(0).rel;
+    if (active.empty()) active = g.mainRel;
+    if (active.empty())
+        for (auto& f : g.fileList)
+            if (f.text) { active = f.rel; break; }
+    if (!active.empty()) OpenFile(active, 0, true);
+    else ShowNoFile();
+    UpdateTitle();
+    if (!g.mainRel.empty() && FileExists(MainPdf())) {
+        g.pdf.Load(MainPdf());
+        std::string log;
+        if (ReadFileBytes(MainLog(), log)) {
+            g.issueList = ParseLatexLog(Utf8ToWide(log), MainDirRel());
+            RefreshIssueList();
+            ApplyIssueMarksToEditor();
+        }
+    }
+    SetStatus(g.mainRel.empty() ? L"컴파일할 문서가 없습니다 — \\documentclass가 들어 있는 .tex 파일을 만드세요"
+                                : L"준비 · Ctrl+Enter(F5)로 컴파일");
+}
+
+// ------------------------------------------------------------------ labels / citations for completion
+
+static std::vector<std::wstring> CollectLabels() {
+    static const std::wregex re(LR"(\\label\{([^}]+)\})");
+    std::set<std::wstring> set;
+    for (auto& kv : g.buffers) {
+        if (ExtOf(kv.first) != L"tex") continue;
+        std::wstring t = BufferText(kv.first);
+        for (std::wsregex_iterator i(t.begin(), t.end(), re), e; i != e; ++i) set.insert((*i)[1].str());
+    }
+    return std::vector<std::wstring>(set.begin(), set.end());
+}
+
+static std::vector<std::wstring> CollectCiteKeys() {
+    static const std::wregex reBib(LR"(@\w+\s*\{\s*([^,\s]+)\s*,)");
+    static const std::wregex reItem(LR"(\\bibitem(?:\[[^\]]*\])?\{([^}]+)\})");
+    std::set<std::wstring> set;
+    for (auto& kv : g.buffers) {
+        std::wstring ext = ExtOf(kv.first);
+        if (ext != L"bib" && ext != L"tex") continue;
+        std::wstring t = BufferText(kv.first);
+        const std::wregex& re = ext == L"bib" ? reBib : reItem;
+        for (std::wsregex_iterator i(t.begin(), t.end(), re), e; i != e; ++i) set.insert((*i)[1].str());
+    }
+    return std::vector<std::wstring>(set.begin(), set.end());
+}
+
+// ------------------------------------------------------------------ compile
+
+static DWORD WINAPI CompileThread(LPVOID p) {
+    CompileJob* job = (CompileJob*)p;
+    job->r = RunProcess(job->latexmk, job->args, job->dir, 180000);
+    ReadFileBytes(job->log, job->logBytes);
+    job->pdfExists = FileExists(job->pdf);
+    if (!PostMessageW(job->hwnd, WM_APP_COMPILED, 0, (LPARAM)job)) delete job;
+    return 0;
+}
+
+static void Compile() {
+    KillTimer(g.hwnd, TIMER_AUTO);
+    // The active tab may have just become a full document (or gained a % !TEX root line).
+    SetCompileTarget(ResolveTarget(g.current));
+    if (g.mainRel.empty()) {
+        SetStatus(L"컴파일할 문서가 없습니다 — \\documentclass가 들어 있는 .tex 파일을 여세요");
+        return;
+    }
+    if (g.latexmk.empty()) {
+        MessageBoxW(g.hwnd, L"latexmk를 찾을 수 없습니다. TeX Live 또는 MiKTeX를 설치하고 PATH에 등록하세요.", kAppName,
+                    MB_ICONERROR);
+        return;
+    }
+    if (g.compiling) {
+        g.pendingCompile = true;
+        return;
+    }
+    if (!SaveAll()) return;
+    static const wchar_t* flags[] = {L"-xelatex", L"-lualatex", L"-pdf"};
+    CompileJob* job = new CompileJob();
+    job->hwnd = g.hwnd;
+    job->latexmk = g.latexmk;
+    job->dir = DirName(AbsOf(g.mainRel));
+    job->args = std::wstring(flags[g.engine]) +
+                L" -interaction=nonstopmode -file-line-error -synctex=1 -outdir=.build " +
+                QuoteArg(BaseName(g.mainRel));
+    job->log = MainLog();
+    job->pdf = MainPdf();
+    job->target = g.mainRel;
+    g.compiling = true;
+    g.pdf.SetBusy(true);
+    SetWindowTextW(g.btnCompile, L"컴파일 중…");
+    SetStatus(L"컴파일 중… (" + g.mainRel + L")");
+    HANDLE th = CreateThread(nullptr, 0, CompileThread, job, 0, nullptr);
+    if (th) CloseHandle(th);
+    else {
+        delete job;
+        g.compiling = false;
+        g.pdf.SetBusy(false);
+    }
+}
+
+static void OnCompiled(CompileJob* job) {
+    g.compiling = false;
+    g.pdf.SetBusy(false);
+    SetWindowTextW(g.btnCompile, L"▶ 컴파일");
+
+    std::vector<Issue> issues = ParseLatexLog(Utf8ToWide(job->logBytes), DirName(job->target));
+    bool ok = job->r.started && !job->r.timedOut && job->r.exitCode == 0;
+    int errs = 0, warns = 0, boxes = 0;
+    for (auto& i : issues) {
+        if (i.type == IssueType::Error) errs++;
+        else if (i.type == IssueType::Warning) warns++;
+        else boxes++;
+    }
+    if (!ok && errs == 0) {
+        Issue it;
+        it.type = IssueType::Error;
+        it.message = !job->r.started  ? L"latexmk를 실행하지 못했습니다."
+                     : job->r.timedOut ? L"컴파일 시간이 초과되었습니다 (180초)."
+                                       : L"latexmk가 실패했습니다. 빌드 → 로그 보기로 전체 로그를 확인하세요.";
+        std::wstring out = Utf8ToWide(job->r.output);
+        if (out.size() > 300) out = out.substr(out.size() - 300);
+        it.detail = Trim(out);
+        issues.insert(issues.begin(), it);
+        errs++;
+    }
+    std::stable_sort(issues.begin(), issues.end(),
+                     [](const Issue& a, const Issue& b) { return (int)a.type < (int)b.type; });
+    // If the user switched to another document while this one compiled, keep showing theirs.
+    bool stillTarget = job->target == g.mainRel;
+    if (stillTarget) {
+        g.issueList = issues;
+        RefreshIssueList();
+        ApplyIssueMarksToEditor();
+        if (job->pdfExists) g.pdf.Load(job->pdf);
+    }
+
+    double secs = job->r.ms / 1000.0;
+    std::wstring msg = BaseName(job->target) + L": ";
+    if (errs) msg += Format(L"오류 %d개 · 경고 %d · 조판 알림 %d · %.1f초", errs, warns, boxes, secs);
+    else msg += Format(L"완료 · 경고 %d · 조판 알림 %d · %.1f초", warns, boxes, secs);
+    SetStatus(msg);
+    if (stillTarget && errs && !g.showIssues) {
+        g.showIssues = true;
+        SendMessageW(g.hwnd, WM_SIZE, 0, 0);
+    }
+    delete job;
+    if (g.pendingCompile) {
+        g.pendingCompile = false;
+        Compile();
+    }
+}
+
+// ------------------------------------------------------------------ SyncTeX
+
+static std::vector<std::map<std::wstring, std::wstring>> ParseSynctex(const std::string& out) {
+    std::vector<std::map<std::wstring, std::wstring>> recs;
+    std::wstring w = Utf8ToWide(out);
+    size_t pos = 0;
+    while (pos < w.size()) {
+        size_t e = w.find(L'\n', pos);
+        if (e == std::wstring::npos) e = w.size();
+        std::wstring line = w.substr(pos, e - pos);
+        if (!line.empty() && line.back() == L'\r') line.pop_back();
+        size_t c = line.find(L':');
+        if (c != std::wstring::npos && c > 0) {
+            std::wstring k = line.substr(0, c), v = line.substr(c + 1);
+            bool keyOk = std::all_of(k.begin(), k.end(), [](wchar_t ch) { return iswalpha(ch); });
+            if (keyOk) {
+                if (k == L"Output") recs.emplace_back();
+                else if (!recs.empty()) recs.back()[k] = v;
+            }
+        }
+        pos = e + 1;
+    }
+    return recs;
+}
+
+static void SyncToPdf() {
+    if (g.synctex.empty() || g.current.empty() || ExtOf(g.current) != L"tex" || !FileExists(MainPdf())) {
+        SetStatus(L"PDF 위치 찾기: 먼저 컴파일하세요");
+        return;
+    }
+    int line, col;
+    g.editor.GetCaret(line, col);
+    std::wstring args = L"view -i " + QuoteArg(Format(L"%d:%d:", line, col) + AbsOf(g.current)) + L" -o " +
+                        QuoteArg(MainPdf());
+    ProcResult r = RunProcess(g.synctex, args, DirName(AbsOf(g.mainRel)), 8000);
+    for (auto& rec : ParseSynctex(r.output)) {
+        if (!rec.count(L"Page")) continue;
+        g.pdf.ShowSyncMark(_wtoi(rec[L"Page"].c_str()), _wtof(rec[L"h"].c_str()), _wtof(rec[L"v"].c_str()),
+                           _wtof(rec[L"W"].c_str()), _wtof(rec[L"H"].c_str()));
+        return;
+    }
+    SetStatus(L"이 위치는 PDF에서 찾지 못했습니다 (저장 후 다시 컴파일해 보세요)");
+}
+
+static void SyncFromPdf(int page, double x, double y) {
+    if (g.synctex.empty() || g.mainRel.empty()) return;
+    std::wstring args = L"edit -o " + QuoteArg(Format(L"%d:%.2f:%.2f:", page, x, y) + MainPdf());
+    std::wstring mainDir = DirName(AbsOf(g.mainRel));
+    ProcResult r = RunProcess(g.synctex, args, mainDir, 8000);
+    for (auto& rec : ParseSynctex(r.output)) {
+        if (!rec.count(L"Input")) continue;
+        std::wstring input = ReplaceAll(rec[L"Input"], L"/", L"\\");
+        if (!(input.size() > 1 && input[1] == L':') && !StartsWith(input, L"\\\\")) input = JoinPath(mainDir, input);
+        std::wstring rel = RelativeTo(FullPath(input), g.workspace);
+        if (!rel.empty() && g.buffers.count(rel)) {
+            OpenFile(rel, _wtoi(rec[L"Line"].c_str()));
+            return;
+        }
+    }
+    SetStatus(L"이 위치에 해당하는 원고를 찾지 못했습니다");
+}
+
+// ------------------------------------------------------------------ dialogs
+
+static std::wstring PickFolder(const std::wstring& start) {
+    std::wstring result;
+    IFileOpenDialog* dlg = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_IFileOpenDialog,
+                                (void**)&dlg)))
+        return result;
+    DWORD opts = 0;
+    dlg->GetOptions(&opts);
+    dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+    dlg->SetTitle(L"작업 폴더 열기");
+    IShellItem* folder = nullptr;
+    if (!start.empty() && SUCCEEDED(SHCreateItemFromParsingName(start.c_str(), nullptr, IID_IShellItem, (void**)&folder))) {
+        dlg->SetFolder(folder);
+        folder->Release();
+    }
+    if (SUCCEEDED(dlg->Show(g.hwnd))) {
+        IShellItem* item = nullptr;
+        if (SUCCEEDED(dlg->GetResult(&item))) {
+            PWSTR path = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+                result = path;
+                CoTaskMemFree(path);
+            }
+            item->Release();
+        }
+    }
+    dlg->Release();
+    return result;
+}
+
+static std::vector<std::wstring> PickImages() {
+    std::vector<std::wstring> out;
+    IFileOpenDialog* dlg = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_IFileOpenDialog,
+                                (void**)&dlg)))
+        return out;
+    COMDLG_FILTERSPEC spec[] = {{L"그림 (png, jpg, pdf, eps)", L"*.png;*.jpg;*.jpeg;*.pdf;*.eps"},
+                                {L"모든 파일", L"*.*"}};
+    dlg->SetFileTypes(2, spec);
+    DWORD opts = 0;
+    dlg->GetOptions(&opts);
+    dlg->SetOptions(opts | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM);
+    dlg->SetTitle(L"그림 추가 (images 폴더로 복사됩니다)");
+    if (SUCCEEDED(dlg->Show(g.hwnd))) {
+        IShellItemArray* arr = nullptr;
+        if (SUCCEEDED(dlg->GetResults(&arr))) {
+            DWORD n = 0;
+            arr->GetCount(&n);
+            for (DWORD i = 0; i < n; i++) {
+                IShellItem* item = nullptr;
+                if (SUCCEEDED(arr->GetItemAt(i, &item))) {
+                    PWSTR path = nullptr;
+                    if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+                        out.push_back(path);
+                        CoTaskMemFree(path);
+                    }
+                    item->Release();
+                }
+            }
+            arr->Release();
+        }
+    }
+    dlg->Release();
+    return out;
+}
+
+static void ImportFiles(const std::vector<std::wstring>& paths) {
+    int count = 0;
+    for (auto& src : paths) {
+        std::wstring ext = ExtOf(src);
+        std::wstring destDir;
+        if (IsAssetExt(ext)) destDir = JoinPath(g.workspace, L"images");
+        else if (IsTextExt(ext)) destDir = g.workspace;
+        else continue;
+        if (IsInside(FullPath(src), g.workspace)) { count++; continue; }
+        EnsureDir(destDir);
+        if (CopyFileW(src.c_str(), JoinPath(destDir, BaseName(src)).c_str(), FALSE)) count++;
+    }
+    if (count) {
+        LoadFiles();
+        SetStatus(Format(L"파일 %d개를 추가했습니다. 파일 목록에서 그림을 더블클릭하면 \\includegraphics가 들어갑니다.", count));
+    }
+}
+
+static void NewFile() {
+    IFileSaveDialog* dlg = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_IFileSaveDialog,
+                                (void**)&dlg)))
+        return;
+    COMDLG_FILTERSPEC spec[] = {{L"LaTeX 원고 (*.tex)", L"*.tex"}, {L"BibTeX (*.bib)", L"*.bib"},
+                                {L"패키지/클래스 (*.sty, *.cls)", L"*.sty;*.cls"}};
+    dlg->SetFileTypes(3, spec);
+    dlg->SetDefaultExtension(L"tex");
+    dlg->SetTitle(L"새 파일 (작업 폴더 안에 만드세요)");
+    dlg->SetFileName(L"chapter.tex");
+    IShellItem* folder = nullptr;
+    if (SUCCEEDED(SHCreateItemFromParsingName(g.workspace.c_str(), nullptr, IID_IShellItem, (void**)&folder))) {
+        dlg->SetFolder(folder);
+        folder->Release();
+    }
+    std::wstring path;
+    if (SUCCEEDED(dlg->Show(g.hwnd))) {
+        IShellItem* item = nullptr;
+        if (SUCCEEDED(dlg->GetResult(&item))) {
+            PWSTR p = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &p))) {
+                path = p;
+                CoTaskMemFree(p);
+            }
+            item->Release();
+        }
+    }
+    dlg->Release();
+    if (path.empty()) return;
+    path = FullPath(path);
+    if (!IsInside(path, g.workspace)) {
+        MessageBoxW(g.hwnd, L"작업 폴더 안에 있는 파일만 만들 수 있습니다.", kAppName, MB_ICONWARNING);
+        return;
+    }
+    std::wstring rel = RelativeTo(path, g.workspace);
+    // Relative path from directory `fromDir` to `target` (both workspace-relative, '/' separated).
+    auto relPath = [](const std::wstring& fromDir, const std::wstring& target) {
+        auto split = [](const std::wstring& s) {
+            std::vector<std::wstring> v;
+            size_t a = 0;
+            while (a < s.size()) {
+                size_t b = s.find(L'/', a);
+                if (b == std::wstring::npos) b = s.size();
+                if (b > a) v.push_back(s.substr(a, b - a));
+                a = b + 1;
+            }
+            return v;
+        };
+        std::vector<std::wstring> f = split(fromDir), t = split(target);
+        size_t k = 0;
+        while (k < f.size() && k + 1 < t.size() && f[k] == t[k]) k++;
+        std::wstring r;
+        for (size_t i = k; i < f.size(); i++) r += L"../";
+        for (size_t i = k; i < t.size(); i++) r += t[i] + (i + 1 < t.size() ? L"/" : L"");
+        return r;
+    };
+    // A file that does not exist yet, or exists but is empty, gets a template.
+    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+    bool exists = GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad) != 0;
+    bool empty = !exists || (fad.nFileSizeLow == 0 && fad.nFileSizeHigh == 0);
+    bool chapter = false;
+    int caretLine = 0;
+    if (empty && ExtOf(rel) == L"tex") {
+        // Standalone document or chapter of the current target?
+        if (!g.mainRel.empty() && rel != g.mainRel) {
+            std::wstring mainName = BaseName(g.mainRel);
+            std::wstring chapterText = L"장(chapter) 파일\n" + mainName + L"에 \\input으로 넣을 파일입니다. "
+                                       L"이 파일을 보면서 컴파일해도 " + mainName + L"이(가) 컴파일됩니다.";
+            TASKDIALOG_BUTTON buttons[] = {
+                {1001, L"새 문서\n\\documentclass가 들어간 완전한 문서를 만듭니다. 이 문서가 컴파일 대상이 됩니다."},
+                {1002, chapterText.c_str()},
+            };
+            TASKDIALOGCONFIG tc = {};
+            tc.cbSize = sizeof(tc);
+            tc.hwndParent = g.hwnd;
+            tc.dwFlags = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
+            tc.pszWindowTitle = kAppName;
+            tc.pszMainInstruction = L"어떤 파일을 만들까요?";
+            std::wstring content = rel;
+            tc.pszContent = content.c_str();
+            tc.cButtons = 2;
+            tc.pButtons = buttons;
+            tc.nDefaultButton = 1001;
+            int choice = 0;
+            if (FAILED(TaskDialogIndirect(&tc, &choice, nullptr, nullptr)) || choice == IDCANCEL) return;
+            chapter = choice == 1002;
+        }
+        std::wstring body;
+        if (chapter) {
+            body = L"% !TEX root = " + relPath(DirName(rel), g.mainRel) + L"\n\n\\section{}\n\n";
+            caretLine = 3;
+        } else {
+            body = L"\\documentclass[11pt,a4paper]{article}\n"
+                   L"\\usepackage[hangul]{kotex}\n"
+                   L"\\usepackage[a4paper, margin=25mm]{geometry}\n"
+                   L"\n"
+                   L"\\title{제목}\n"
+                   L"\\author{}\n"
+                   L"\\date{\\today}\n"
+                   L"\n"
+                   L"\\begin{document}\n"
+                   L"\\maketitle\n"
+                   L"\n"
+                   L"\n"
+                   L"\n"
+                   L"\\end{document}\n";
+            caretLine = 12;
+        }
+        EnsureDir(DirName(path));
+        SaveTextFile(path, body, false, false);
+        // The file may already be loaded (it existed, empty): refresh that copy too.
+        auto bit = g.buffers.find(rel);
+        if (bit != g.buffers.end()) {
+            bit->second.text = body;
+            bit->second.dirty = false;
+            g.tabs.SetDirty(rel, false);
+            if (rel == g.current) {
+                g.editor.SetText(body);
+                g.editor.MarkSaved();
+            } else {
+                ReleaseDoc(rel);
+            }
+        }
+    } else if (!exists) {
+        EnsureDir(DirName(path));
+        SaveTextFile(path, L"", false, false);
+    }
+    LoadFiles();
+    OpenFile(rel, caretLine, true);
+    SetCompileTarget(ResolveTarget(rel));
+    if (chapter) {
+        std::wstring r = relPath(MainDirRel(), rel);
+        if (EndsWith(r, L".tex")) r.resize(r.size() - 4);
+        SetStatus(L"장 파일을 만들었습니다. " + BaseName(g.mainRel) + L"에 \\input{" + r + L"} 를 넣으세요.");
+    } else if (ExtOf(rel) == L"tex") {
+        SetStatus(L"새 문서를 만들었습니다. 이제 이 문서가 컴파일 대상입니다.");
+    }
+}
+
+// ---- find / replace (modeless dialog from app.rc) ----
+
+static std::wstring DlgText(int id) {
+    HWND h = GetDlgItem(g.findDlg, id);
+    int n = GetWindowTextLengthW(h);
+    std::wstring s(n + 1, L'\0');
+    GetWindowTextW(h, &s[0], n + 1);
+    s.resize(n);
+    return s;
+}
+static bool DlgChecked(int id) { return IsDlgButtonChecked(g.findDlg, id) == BST_CHECKED; }
+static void DlgStatus(const std::wstring& s) { SetDlgItemTextW(g.findDlg, IDC_FIND_STATUS, s.c_str()); }
+
+static void DoFind(bool down) {
+    std::wstring what = DlgText(IDC_FIND_WHAT);
+    if (what.empty()) return;
+    bool found = g.editor.Find(what, down, DlgChecked(IDC_MATCHCASE), DlgChecked(IDC_WHOLEWORD), DlgChecked(IDC_REGEX));
+    std::wstring msg = found ? L"" : L"찾을 수 없습니다: " + what;
+    DlgStatus(msg);
+    if (!found) {
+        MessageBeep(MB_OK);
+        SetStatus(msg);
+    }
+}
+
+static INT_PTR CALLBACK FindDlgProc(HWND h, UINT msg, WPARAM wp, LPARAM) {
+    switch (msg) {
+    case WM_INITDIALOG:
+        SendMessageW(GetDlgItem(h, IDC_FIND_STATUS), WM_SETFONT, (WPARAM)SendMessageW(h, WM_GETFONT, 0, 0), FALSE);
+        return TRUE;
+    case WM_COMMAND:
+        switch (LOWORD(wp)) {
+        case IDC_FINDNEXT: DoFind(true); return TRUE;
+        case IDC_FINDPREV: DoFind(false); return TRUE;
+        case IDC_REPLACE: {
+            std::wstring what = DlgText(IDC_FIND_WHAT);
+            bool found = g.editor.ReplaceCurrent(what, DlgText(IDC_REPLACE_WITH), DlgChecked(IDC_MATCHCASE),
+                                                 DlgChecked(IDC_WHOLEWORD), DlgChecked(IDC_REGEX));
+            DlgStatus(found ? L"" : L"더 이상 찾을 수 없습니다");
+            return TRUE;
+        }
+        case IDC_REPLACEALL: {
+            int n = g.editor.ReplaceAll(DlgText(IDC_FIND_WHAT), DlgText(IDC_REPLACE_WITH), DlgChecked(IDC_MATCHCASE),
+                                        DlgChecked(IDC_WHOLEWORD), DlgChecked(IDC_REGEX));
+            DlgStatus(Format(L"%d곳을 바꿨습니다", n));
+            SetStatus(Format(L"%d곳을 바꿨습니다", n));
+            return TRUE;
+        }
+        case IDCANCEL:
+            ShowWindow(h, SW_HIDE);
+            g.editor.Focus();
+            return TRUE;
+        }
+        break;
+    case WM_CLOSE:
+        ShowWindow(h, SW_HIDE);
+        g.editor.Focus();
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void ShowFind(bool replace) {
+    if (!g.findDlg) {
+        g.findDlg = CreateDialogW(g.inst, MAKEINTRESOURCEW(IDD_FIND), g.hwnd, FindDlgProc);
+        if (!g.findDlg) return;
+        RECT wr, dr;
+        GetWindowRect(g.editor.Hwnd(), &wr);
+        GetWindowRect(g.findDlg, &dr);
+        SetWindowPos(g.findDlg, nullptr, wr.right - (dr.right - dr.left) - S(24), wr.top + S(12), 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER);
+    }
+    std::wstring sel = g.editor.SelectedText();
+    if (!sel.empty() && sel.find(L'\n') == std::wstring::npos && sel.size() < 200)
+        SetDlgItemTextW(g.findDlg, IDC_FIND_WHAT, sel.c_str());
+    DlgStatus(L"");
+    ShowWindow(g.findDlg, SW_SHOW);
+    HWND field = GetDlgItem(g.findDlg, replace ? IDC_REPLACE_WITH : IDC_FIND_WHAT);
+    SetFocus(field);
+    SendMessageW(field, EM_SETSEL, 0, -1);
+}
+
+static void FindAgain(bool down) {
+    if (!g.findDlg || DlgText(IDC_FIND_WHAT).empty()) {
+        ShowFind(false);
+        return;
+    }
+    DoFind(down);
+}
+
+// ------------------------------------------------------------------ UI construction
+
+// Owner-drawn buttons track hover themselves so they can show a hover colour.
+static LRESULT CALLBACK ButtonHoverProc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_MOUSEMOVE && g.hotButton != h) {
+        HWND old = g.hotButton;
+        g.hotButton = h;
+        if (old) InvalidateRect(old, nullptr, FALSE);
+        InvalidateRect(h, nullptr, FALSE);
+        TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, h, 0};
+        TrackMouseEvent(&tme);
+    } else if (msg == WM_MOUSELEAVE && g.hotButton == h) {
+        g.hotButton = nullptr;
+        InvalidateRect(h, nullptr, FALSE);
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+
+static HWND MakeButton(const wchar_t* text, int id, DWORD extra = 0) {
+    HWND h = CreateWindowExW(0, L"BUTTON", text, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | extra, 0, 0, 10, 10,
+                             g.hwnd, (HMENU)(INT_PTR)id, g.inst, nullptr);
+    SetWindowSubclass(h, ButtonHoverProc, 1, 0);
+    return h;
+}
+
+static bool OnSidebar(HWND h) { return h == g.lblFiles || h == g.lblOutline || h == g.btnNewFile; }
+static bool OnPdfBar(HWND h) {
+    return h == g.lblZoom || h == g.btnZoomOut || h == g.btnZoomIn || h == g.btnFit || h == g.btnSync || h == g.btnOpenPdf;
+}
+static COLORREF BackgroundOf(HWND h) {
+    return OnSidebar(h) ? theme::Sidebar : OnPdfBar(h) ? theme::Strip : theme::Chrome;
+}
+
+static void FillRound(HDC dc, const RECT& r, int radius, COLORREF fill, COLORREF border) {
+    Gdiplus::Graphics gr(dc);
+    gr.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    Gdiplus::GraphicsPath path;
+    Gdiplus::REAL x = r.left + 0.5f, y = r.top + 0.5f, w = (Gdiplus::REAL)(r.right - r.left - 1),
+                  hgt = (Gdiplus::REAL)(r.bottom - r.top - 1), d = (Gdiplus::REAL)(radius * 2);
+    path.AddArc(x, y, d, d, 180, 90);
+    path.AddArc(x + w - d, y, d, d, 270, 90);
+    path.AddArc(x + w - d, y + hgt - d, d, d, 0, 90);
+    path.AddArc(x, y + hgt - d, d, d, 90, 90);
+    path.CloseFigure();
+    Gdiplus::SolidBrush brush(Gdiplus::Color(255, GetRValue(fill), GetGValue(fill), GetBValue(fill)));
+    gr.FillPath(&brush, &path);
+    if (border != fill) {
+        Gdiplus::Pen pen(Gdiplus::Color(255, GetRValue(border), GetGValue(border), GetBValue(border)), 1.0f);
+        gr.DrawPath(&pen, &path);
+    }
+}
+
+static void DrawButton(const DRAWITEMSTRUCT* d) {
+    HWND h = d->hwndItem;
+    RECT r = d->rcItem;
+    bool primary = d->CtlID == IDC_COMPILE;
+    bool pressed = d->itemState & ODS_SELECTED;
+    bool disabled = d->itemState & ODS_DISABLED;
+    bool hot = g.hotButton == h && !disabled;
+    HBRUSH bg = CreateSolidBrush(BackgroundOf(h));
+    FillRect(d->hDC, &r, bg);
+    DeleteObject(bg);
+    COLORREF fill, border, text;
+    if (primary) {
+        fill = pressed ? theme::AccentDark : hot ? RGB(0x22, 0x7B, 0xC8) : theme::Accent;
+        border = fill;
+        text = RGB(0xFF, 0xFF, 0xFF);
+    } else {
+        fill = pressed ? theme::AccentSoft : hot ? theme::AccentHover : theme::Surface;
+        border = hot || pressed ? theme::BorderStrong : theme::Border;
+        text = disabled ? theme::Faint : theme::Text;
+    }
+    FillRound(d->hDC, r, S(5), fill, border);
+    wchar_t label[128] = L"";
+    GetWindowTextW(h, label, 128);
+    HFONT font = d->CtlID == IDC_BOLD ? g.boldFont : d->CtlID == IDC_ITALIC ? g.italicFont : g.uiFont;
+    if (primary) font = g.boldFont;
+    HGDIOBJ old = SelectObject(d->hDC, font);
+    SetBkMode(d->hDC, TRANSPARENT);
+    SetTextColor(d->hDC, text);
+    if (pressed) OffsetRect(&r, 0, 1);
+    DrawTextW(d->hDC, label, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(d->hDC, old);
+}
+
+// Outline entries: indentation encodes the heading level (3 spaces per level).
+static void DrawOutlineItem(const DRAWITEMSTRUCT* d) {
+    if (d->itemID == (UINT)-1) return;
+    RECT r = d->rcItem;
+    bool sel = d->itemState & ODS_SELECTED;
+    HBRUSH bg = CreateSolidBrush(sel ? theme::AccentSoft : theme::Sidebar);
+    FillRect(d->hDC, &r, bg);
+    DeleteObject(bg);
+    int len = (int)SendMessageW(d->hwndItem, LB_GETTEXTLEN, d->itemID, 0);
+    std::wstring s(len + 1, L'\0');
+    SendMessageW(d->hwndItem, LB_GETTEXT, d->itemID, (LPARAM)&s[0]);
+    s.resize(len);
+    size_t sp = s.find_first_not_of(L' ');
+    int level = sp == std::wstring::npos ? 0 : (int)sp / 3;
+    std::wstring text = sp == std::wstring::npos ? s : s.substr(sp);
+    bool placeholder = g.outlineLines.empty();
+    int x = r.left + S(14) + level * S(14);
+    if (!placeholder) {
+        // level marker: accent bar for chapters/sections, small dot below that
+        int cy = (r.top + r.bottom) / 2;
+        HBRUSH mb = CreateSolidBrush(level <= 1 ? theme::Accent : theme::Faint);
+        RECT mr = level <= 1 ? RECT{x, cy - S(6), x + S(3), cy + S(6)} : RECT{x, cy - S(2), x + S(4), cy + S(2)};
+        FillRect(d->hDC, &mr, mb);
+        DeleteObject(mb);
+        x += S(10);
+    }
+    RECT tr = {x, r.top, r.right - S(6), r.bottom};
+    HGDIOBJ old = SelectObject(d->hDC, level <= 1 && !placeholder ? g.uiFont : g.uiFont);
+    SetBkMode(d->hDC, TRANSPARENT);
+    SetTextColor(d->hDC, placeholder ? theme::Faint : level <= 1 ? theme::Text : theme::Muted);
+    DrawTextW(d->hDC, text.c_str(), -1, &tr, DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    SelectObject(d->hDC, old);
+}
+static HWND MakeLabel(const wchar_t* text, int id, DWORD extra = 0) {
+    return CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | SS_NOPREFIX | extra, 0, 0, 10, 10, g.hwnd,
+                           (HMENU)(INT_PTR)id, g.inst, nullptr);
+}
+
+static void ApplyFonts() {
+    if (g.uiFont) DeleteObject(g.uiFont);
+    NONCLIENTMETRICSW ncm = {sizeof(ncm)};
+    SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, g.dpi);
+    LOGFONTW lf = ncm.lfMessageFont;
+    if (lf.lfHeight > -MulDiv(9, g.dpi, 72)) lf.lfHeight = -MulDiv(9, g.dpi, 72);  // at least 9pt
+    g.uiFont = CreateFontIndirectW(&lf);
+    for (HFONT* f : {&g.headerFont, &g.boldFont, &g.italicFont})
+        if (*f) DeleteObject(*f);
+    LOGFONTW b = lf;
+    b.lfWeight = FW_SEMIBOLD;
+    g.boldFont = CreateFontIndirectW(&b);
+    LOGFONTW it = lf;
+    it.lfItalic = TRUE;
+    wcscpy(it.lfFaceName, L"Georgia");
+    g.italicFont = CreateFontIndirectW(&it);
+    LOGFONTW hd = lf;
+    hd.lfWeight = FW_BOLD;
+    hd.lfHeight = lf.lfHeight * 9 / 10;
+    g.headerFont = CreateFontIndirectW(&hd);
+    EnumChildWindows(g.hwnd, [](HWND h, LPARAM f) -> BOOL {
+        if (GetParent(h) == g.hwnd && h != g.editor.Hwnd() && h != g.pdf.Hwnd()) SendMessageW(h, WM_SETFONT, f, TRUE);
+        return TRUE;
+    }, (LPARAM)g.uiFont);
+    SendMessageW(g.lblFiles, WM_SETFONT, (WPARAM)g.headerFont, TRUE);
+    SendMessageW(g.lblOutline, WM_SETFONT, (WPARAM)g.headerFont, TRUE);
+    g.tabs.SetFont(g.uiFont);
+
+    // file tree: DPI-sized icons and roomy rows
+    if (g.treeImages) ImageList_Destroy(g.treeImages);
+    g.treeImages = BuildIconList(S(16));
+    TreeView_SetImageList(g.files, g.treeImages, TVSIL_NORMAL);
+    TreeView_SetItemHeight(g.files, S(26));
+    TreeView_SetIndent(g.files, S(12));
+    SendMessageW(g.outline, LB_SETITEMHEIGHT, 0, S(26));
+}
+
+static void CopyPathToClipboard(const std::wstring& rel) {
+    std::wstring path = AbsOf(rel);
+    if (!OpenClipboard(g.hwnd)) return;
+    EmptyClipboard();
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (path.size() + 1) * sizeof(wchar_t));
+    if (mem) {
+        memcpy(GlobalLock(mem), path.c_str(), (path.size() + 1) * sizeof(wchar_t));
+        GlobalUnlock(mem);
+        SetClipboardData(CF_UNICODETEXT, mem);
+    }
+    CloseClipboard();
+    SetStatus(L"경로를 복사했습니다: " + path);
+}
+
+static void RevealInExplorer(const std::wstring& rel) {
+    ShellExecuteW(g.hwnd, L"open", L"explorer.exe", (L"/select," + QuoteArg(AbsOf(rel))).c_str(), nullptr, SW_SHOW);
+}
+
+static void TabContextMenu(std::wstring rel, POINT pt) {
+    enum { CM_CLOSE = 1, CM_OTHERS, CM_RIGHT, CM_SAVED, CM_ALL, CM_MAIN, CM_COPY, CM_REVEAL };
+    int idx = g.tabs.Find(rel);
+    bool isRoot = false;
+    for (auto& f : g.fileList)
+        if (f.rel == rel) isRoot = f.root;
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, CM_CLOSE, L"닫기\tCtrl+W");
+    AppendMenuW(m, MF_STRING | (g.tabs.Count() > 1 ? 0 : MF_GRAYED), CM_OTHERS, L"다른 탭 모두 닫기");
+    AppendMenuW(m, MF_STRING | (idx + 1 < g.tabs.Count() ? 0 : MF_GRAYED), CM_RIGHT, L"오른쪽 탭 닫기");
+    AppendMenuW(m, MF_STRING, CM_SAVED, L"저장된 탭 닫기");
+    AppendMenuW(m, MF_STRING, CM_ALL, L"모두 닫기");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | (isRoot && rel != g.mainRel ? 0 : MF_GRAYED), CM_MAIN, L"컴파일 대상으로 설정");
+    AppendMenuW(m, MF_STRING, CM_COPY, L"경로 복사");
+    AppendMenuW(m, MF_STRING, CM_REVEAL, L"파일 탐색기에서 보기");
+    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g.hwnd, nullptr);
+    DestroyMenu(m);
+    std::vector<std::wstring> list;
+    switch (cmd) {
+    case CM_CLOSE: CloseTab(rel); break;
+    case CM_OTHERS:
+        for (int i = 0; i < g.tabs.Count(); i++)
+            if (g.tabs.At(i).rel != rel) list.push_back(g.tabs.At(i).rel);
+        CloseTabs(list);
+        break;
+    case CM_RIGHT:
+        for (int i = idx + 1; i < g.tabs.Count(); i++) list.push_back(g.tabs.At(i).rel);
+        CloseTabs(list);
+        break;
+    case CM_SAVED:
+        for (int i = 0; i < g.tabs.Count(); i++)
+            if (!g.tabs.At(i).dirty) list.push_back(g.tabs.At(i).rel);
+        CloseTabs(list);
+        break;
+    case CM_ALL:
+        for (int i = 0; i < g.tabs.Count(); i++) list.push_back(g.tabs.At(i).rel);
+        CloseTabs(list);
+        break;
+    case CM_MAIN:
+        SetCompileTarget(rel);
+        SetStatus(L"컴파일 대상: " + rel);
+        break;
+    case CM_COPY: CopyPathToClipboard(rel); break;
+    case CM_REVEAL: RevealInExplorer(rel); break;
+    }
+}
+
+static void InsertGraphics(const std::wstring& assetRel) {
+    if (g.current.empty()) return;
+    std::wstring rel = assetRel, md = MainDirRel();
+    if (!md.empty() && StartsWith(rel, md + L"/")) rel = rel.substr(md.size() + 1);
+    g.editor.InsertTemplate(L"\\includegraphics[width=0.8\\linewidth]{" + rel + L"}‸");
+}
+
+static void TreeContextMenu(int fileIndex, POINT pt) {
+    enum { CM_OPEN = 1, CM_PIN, CM_TARGET, CM_INSERT, CM_COPY, CM_REVEAL, CM_NEW };
+    HMENU m = CreatePopupMenu();
+    std::wstring rel;
+    if (fileIndex >= 0 && fileIndex < (int)g.fileList.size()) {
+        const FileEntry& f = g.fileList[fileIndex];
+        rel = f.rel;
+        if (f.text) {
+            AppendMenuW(m, MF_STRING, CM_OPEN, L"열기 (미리보기)");
+            AppendMenuW(m, MF_STRING, CM_PIN, L"탭으로 열기");
+            AppendMenuW(m, MF_STRING | (f.root && f.rel != g.mainRel ? 0 : MF_GRAYED), CM_TARGET, L"컴파일 대상으로 설정");
+        } else {
+            AppendMenuW(m, MF_STRING | (g.current.empty() ? MF_GRAYED : 0), CM_INSERT, L"\\includegraphics로 넣기");
+        }
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING, CM_COPY, L"경로 복사");
+        AppendMenuW(m, MF_STRING, CM_REVEAL, L"파일 탐색기에서 보기");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    }
+    AppendMenuW(m, MF_STRING, CM_NEW, L"새 파일...\tCtrl+N");
+    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g.hwnd, nullptr);
+    DestroyMenu(m);
+    switch (cmd) {
+    case CM_OPEN: OpenFile(rel); break;
+    case CM_PIN: OpenFile(rel, 0, true); break;
+    case CM_TARGET: OpenFile(rel, 0, true); SetCompileTarget(rel); break;
+    case CM_INSERT: InsertGraphics(rel); break;
+    case CM_COPY: CopyPathToClipboard(rel); break;
+    case CM_REVEAL: RevealInExplorer(rel); break;
+    case CM_NEW: NewFile(); break;
+    }
+}
+
+static void BuildMenu() {
+    HMENU file = CreatePopupMenu();
+    AppendMenuW(file, MF_STRING, ID_FILE_NEW, L"새 파일...\tCtrl+N");
+    AppendMenuW(file, MF_STRING, ID_FILE_OPENFOLDER, L"작업 폴더 열기...\tCtrl+O");
+    AppendMenuW(file, MF_STRING, ID_FILE_SAVE, L"모두 저장\tCtrl+S");
+    AppendMenuW(file, MF_STRING, ID_FILE_CLOSETAB, L"탭 닫기\tCtrl+W");
+    AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(file, MF_STRING, ID_FILE_ADDIMAGE, L"그림 추가...");
+    AppendMenuW(file, MF_STRING, ID_FILE_REFRESH, L"파일 목록 새로 고침");
+    AppendMenuW(file, MF_STRING, ID_FILE_EXPLORER, L"탐색기에서 작업 폴더 열기");
+    AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(file, MF_STRING, ID_FILE_EXIT, L"끝내기\tAlt+F4");
+
+    HMENU edit = CreatePopupMenu();
+    AppendMenuW(edit, MF_STRING, ID_EDIT_UNDO, L"실행 취소\tCtrl+Z");
+    AppendMenuW(edit, MF_STRING, ID_EDIT_REDO, L"다시 실행\tCtrl+Y");
+    AppendMenuW(edit, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(edit, MF_STRING, ID_EDIT_CUT, L"잘라내기\tCtrl+X");
+    AppendMenuW(edit, MF_STRING, ID_EDIT_COPY, L"복사\tCtrl+C");
+    AppendMenuW(edit, MF_STRING, ID_EDIT_PASTE, L"붙여넣기\tCtrl+V");
+    AppendMenuW(edit, MF_STRING, ID_EDIT_SELALL, L"모두 선택\tCtrl+A");
+    AppendMenuW(edit, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(edit, MF_STRING, ID_EDIT_FIND, L"찾기...\tCtrl+F");
+    AppendMenuW(edit, MF_STRING, ID_EDIT_FINDNEXT, L"다음 찾기\tF3");
+    AppendMenuW(edit, MF_STRING, ID_EDIT_FINDPREV, L"이전 찾기\tShift+F3");
+    AppendMenuW(edit, MF_STRING, ID_EDIT_REPLACE, L"바꾸기...\tCtrl+H");
+    AppendMenuW(edit, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(edit, MF_STRING, ID_EDIT_COMMENT, L"주석 토글\tCtrl+/");
+    AppendMenuW(edit, MF_STRING, ID_EDIT_COMPLETE, L"자동 완성\tCtrl+Space");
+    AppendMenuW(edit, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(edit, MF_STRING, ID_EDIT_FOLDALL, L"모두 접기\tAlt+0");
+    AppendMenuW(edit, MF_STRING, ID_EDIT_UNFOLDALL, L"모두 펼치기\tAlt+Shift+0");
+
+    g.snippetMenu = CreatePopupMenu();
+    AppendMenuW(g.snippetMenu, MF_STRING, ID_FMT_BOLD, L"굵게\tCtrl+B");
+    AppendMenuW(g.snippetMenu, MF_STRING, ID_FMT_ITALIC, L"강조\tCtrl+I");
+    AppendMenuW(g.snippetMenu, MF_STRING, ID_FMT_MATH, L"인라인 수식\tCtrl+M");
+    AppendMenuW(g.snippetMenu, MF_SEPARATOR, 0, nullptr);
+    for (size_t i = 0; i < sizeof(kSnippets) / sizeof(kSnippets[0]); i++)
+        AppendMenuW(g.snippetMenu, MF_STRING, ID_SNIP_BASE + (UINT)i, kSnippets[i].label);
+
+    HMENU build = CreatePopupMenu();
+    AppendMenuW(build, MF_STRING, ID_BUILD_COMPILE, L"컴파일\tCtrl+Enter / F5");
+    AppendMenuW(build, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(build, MF_STRING, ID_BUILD_XE, L"XeLaTeX");
+    AppendMenuW(build, MF_STRING, ID_BUILD_LUA, L"LuaLaTeX");
+    AppendMenuW(build, MF_STRING, ID_BUILD_PDF, L"pdfLaTeX");
+    AppendMenuW(build, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(build, MF_STRING, ID_BUILD_AUTO, L"입력 멈추면 자동 컴파일");
+    AppendMenuW(build, MF_STRING, ID_BUILD_LOG, L"로그 파일 열기");
+    AppendMenuW(build, MF_STRING, ID_BUILD_CLEAN, L"빌드 폴더(.build) 정리");
+
+    HMENU view = CreatePopupMenu();
+    AppendMenuW(view, MF_STRING, ID_TAB_NEXT, L"다음 탭\tCtrl+Tab");
+    AppendMenuW(view, MF_STRING, ID_TAB_PREV, L"이전 탭\tCtrl+Shift+Tab");
+    AppendMenuW(view, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(view, MF_STRING, ID_VIEW_SYNC, L"커서 위치를 PDF에서 보기\tCtrl+J");
+    AppendMenuW(view, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(view, MF_STRING, ID_VIEW_ZOOMIN, L"PDF 확대\tCtrl+=");
+    AppendMenuW(view, MF_STRING, ID_VIEW_ZOOMOUT, L"PDF 축소\tCtrl+-");
+    AppendMenuW(view, MF_STRING, ID_VIEW_FIT, L"PDF 폭에 맞춤\tCtrl+0");
+    AppendMenuW(view, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(view, MF_STRING, ID_VIEW_ISSUES, L"문제 패널\tF8");
+    AppendMenuW(view, MF_STRING, ID_VIEW_ANNOT, L"오류 메시지를 줄 아래에 표시");
+    AppendMenuW(view, MF_STRING, ID_VIEW_OPENPDF, L"PDF를 기본 뷰어로 열기");
+
+    HMENU help = CreatePopupMenu();
+    AppendMenuW(help, MF_STRING, ID_HELP_KEYS, L"단축키");
+    AppendMenuW(help, MF_STRING, ID_HELP_ABOUT, L"정보");
+
+    g.menu = CreateMenu();
+    AppendMenuW(g.menu, MF_POPUP, (UINT_PTR)file, L"파일(&F)");
+    AppendMenuW(g.menu, MF_POPUP, (UINT_PTR)edit, L"편집(&E)");
+    AppendMenuW(g.menu, MF_POPUP, (UINT_PTR)g.snippetMenu, L"삽입(&I)");
+    AppendMenuW(g.menu, MF_POPUP, (UINT_PTR)build, L"빌드(&B)");
+    AppendMenuW(g.menu, MF_POPUP, (UINT_PTR)view, L"보기(&V)");
+    AppendMenuW(g.menu, MF_POPUP, (UINT_PTR)help, L"도움말(&H)");
+    SetMenu(g.hwnd, g.menu);
+
+    ACCEL acc[] = {
+        {FCONTROL | FVIRTKEY, 'S', ID_FILE_SAVE},
+        {FCONTROL | FVIRTKEY, 'W', ID_FILE_CLOSETAB},
+        {FCONTROL | FVIRTKEY, VK_F4, ID_FILE_CLOSETAB},
+        {FCONTROL | FVIRTKEY, VK_TAB, ID_TAB_NEXT},
+        {FCONTROL | FSHIFT | FVIRTKEY, VK_TAB, ID_TAB_PREV},
+        {FCONTROL | FVIRTKEY, VK_NEXT, ID_TAB_NEXT},
+        {FCONTROL | FVIRTKEY, VK_PRIOR, ID_TAB_PREV},
+        {FCONTROL | FVIRTKEY, 'N', ID_FILE_NEW},
+        {FCONTROL | FVIRTKEY, 'O', ID_FILE_OPENFOLDER},
+        {FCONTROL | FVIRTKEY, VK_RETURN, ID_BUILD_COMPILE},
+        {FVIRTKEY, VK_F5, ID_BUILD_COMPILE},
+        {FCONTROL | FVIRTKEY, 'J', ID_VIEW_SYNC},
+        {FCONTROL | FVIRTKEY, 'B', ID_FMT_BOLD},
+        {FCONTROL | FVIRTKEY, 'I', ID_FMT_ITALIC},
+        {FCONTROL | FVIRTKEY, 'M', ID_FMT_MATH},
+        {FCONTROL | FVIRTKEY, VK_OEM_2, ID_EDIT_COMMENT},
+        {FCONTROL | FVIRTKEY, VK_DIVIDE, ID_EDIT_COMMENT},
+        {FCONTROL | FVIRTKEY, 'F', ID_EDIT_FIND},
+        {FCONTROL | FVIRTKEY, 'H', ID_EDIT_REPLACE},
+        {FVIRTKEY, VK_F3, ID_EDIT_FINDNEXT},
+        {FSHIFT | FVIRTKEY, VK_F3, ID_EDIT_FINDPREV},
+        {FCONTROL | FVIRTKEY, VK_SPACE, ID_EDIT_COMPLETE},
+        {FVIRTKEY, VK_F8, ID_VIEW_ISSUES},
+        {FCONTROL | FVIRTKEY, VK_OEM_PLUS, ID_VIEW_ZOOMIN},
+        {FCONTROL | FVIRTKEY, VK_OEM_MINUS, ID_VIEW_ZOOMOUT},
+        {FCONTROL | FVIRTKEY, '0', ID_VIEW_FIT},
+        {FALT | FVIRTKEY, '0', ID_EDIT_FOLDALL},
+        {FALT | FSHIFT | FVIRTKEY, '0', ID_EDIT_UNFOLDALL},
+    };
+    g.accel = CreateAcceleratorTableW(acc, sizeof(acc) / sizeof(acc[0]));
+}
+
+static void UpdateMenuChecks() {
+    CheckMenuRadioItem(g.menu, ID_BUILD_XE, ID_BUILD_PDF, ID_BUILD_XE + g.engine, MF_BYCOMMAND);
+    CheckMenuItem(g.menu, ID_BUILD_AUTO, g.autoCompile ? MF_CHECKED : MF_UNCHECKED);
+    CheckMenuItem(g.menu, ID_VIEW_ISSUES, g.showIssues ? MF_CHECKED : MF_UNCHECKED);
+    CheckMenuItem(g.menu, ID_VIEW_ANNOT, g.editor.AnnotationsVisible() ? MF_CHECKED : MF_UNCHECKED);
+    SendMessageW(g.cbEngine, CB_SETCURSEL, g.engine, 0);
+    SendMessageW(g.chkAuto, BM_SETCHECK, g.autoCompile ? BST_CHECKED : BST_UNCHECKED, 0);
+}
+
+static void UpdateZoomLabel() {
+    // 100% = actual size: one PDF point is dpi/72 device pixels.
+    std::wstring t = Format(L"%d%%", (int)(g.pdf.Scale() * 72.0 / g.dpi * 100 + 0.5));
+    if (g.pdf.IsFit()) t = L"맞춤 " + t;
+    SetWindowTextW(g.lblZoom, t.c_str());
+}
+
+static void CreateControls() {
+    g.brChrome = CreateSolidBrush(theme::Chrome);
+    g.brSidebar = CreateSolidBrush(theme::Sidebar);
+    g.brStrip = CreateSolidBrush(theme::Strip);
+    g.btnCompile = MakeButton(L"▶  컴파일", IDC_COMPILE);
+    g.lblEngine = MakeLabel(L"엔진", IDC_LBL_ENGINE, SS_CENTERIMAGE);
+    g.cbEngine = CreateWindowExW(0, WC_COMBOBOXW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST, 0, 0, 10,
+                                 10, g.hwnd, (HMENU)IDC_ENGINE, g.inst, nullptr);
+    SendMessageW(g.cbEngine, CB_ADDSTRING, 0, (LPARAM)L"XeLaTeX");
+    SendMessageW(g.cbEngine, CB_ADDSTRING, 0, (LPARAM)L"LuaLaTeX");
+    SendMessageW(g.cbEngine, CB_ADDSTRING, 0, (LPARAM)L"pdfLaTeX");
+    g.lblMain = MakeLabel(L"컴파일 대상", IDC_LBL_MAIN, SS_CENTERIMAGE);
+    g.cbMain = CreateWindowExW(0, WC_COMBOBOXW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                               0, 0, 10, 10, g.hwnd, (HMENU)IDC_MAIN, g.inst, nullptr);
+    g.chkAuto = CreateWindowExW(0, L"BUTTON", L"자동 컴파일", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 0, 0,
+                                10, 10, g.hwnd, (HMENU)IDC_AUTO, g.inst, nullptr);
+    g.btnBold = MakeButton(L"B", IDC_BOLD);
+    g.btnItalic = MakeButton(L"I", IDC_ITALIC);
+    g.btnMath = MakeButton(L"∑", IDC_MATH);
+    g.btnInsert = MakeButton(L"삽입 ▾", IDC_INSERT);
+
+    g.lblFiles = MakeLabel(L"파일", IDC_LBL_FILES, SS_CENTERIMAGE);
+    g.btnNewFile = MakeButton(L"+", IDC_NEWFILE);
+    g.files = CreateWindowExW(0, WC_TREEVIEWW, L"",
+                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | TVS_HASBUTTONS | TVS_LINESATROOT |
+                                  TVS_SHOWSELALWAYS | TVS_FULLROWSELECT | TVS_TRACKSELECT | TVS_NOHSCROLL,
+                              0, 0, 10, 10, g.hwnd, (HMENU)IDC_FILES, g.inst, nullptr);
+    SetWindowTheme(g.files, L"Explorer", nullptr);  // modern chevrons and soft blue selection
+    TreeView_SetExtendedStyle(g.files, TVS_EX_DOUBLEBUFFER | TVS_EX_FADEINOUTEXPANDOS,
+                              TVS_EX_DOUBLEBUFFER | TVS_EX_FADEINOUTEXPANDOS);
+    TreeView_SetBkColor(g.files, theme::Sidebar);
+    TreeView_SetTextColor(g.files, theme::Text);
+    g.lblOutline = MakeLabel(L"개요", IDC_LBL_OUTLINE, SS_CENTERIMAGE);
+    g.outline = CreateWindowExW(0, L"LISTBOX", L"",
+                                WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT |
+                                    LBS_OWNERDRAWFIXED | LBS_HASSTRINGS,
+                                0, 0, 10, 10, g.hwnd, (HMENU)IDC_OUTLINE, g.inst, nullptr);
+
+    g.tabs.Create(g.hwnd, IDC_TABS);
+    g.editor.Create(g.hwnd, IDC_EDITOR);
+    g.issues = CreateWindowExW(0, WC_LISTVIEWW, L"",
+                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS |
+                                   LVS_NOSORTHEADER,
+                               0, 0, 10, 10, g.hwnd, (HMENU)IDC_ISSUES, g.inst, nullptr);
+    ListView_SetExtendedListViewStyle(g.issues, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
+    SetWindowTheme(g.issues, L"Explorer", nullptr);
+    ListView_SetBkColor(g.issues, theme::EditorBg);
+    ListView_SetTextBkColor(g.issues, theme::EditorBg);
+    ListView_SetTextColor(g.issues, theme::Text);
+    LVCOLUMNW col = {};
+    col.mask = LVCF_TEXT | LVCF_WIDTH;
+    col.pszText = (LPWSTR)L"종류";
+    col.cx = S(52);
+    ListView_InsertColumn(g.issues, 0, &col);
+    col.pszText = (LPWSTR)L"위치";
+    col.cx = S(120);
+    ListView_InsertColumn(g.issues, 1, &col);
+    col.pszText = (LPWSTR)L"메시지";
+    col.cx = S(600);
+    ListView_InsertColumn(g.issues, 2, &col);
+
+    g.btnZoomOut = MakeButton(L"−", IDC_ZOOMOUT);
+    g.lblZoom = MakeLabel(L"", IDC_LBL_ZOOM, SS_CENTER | SS_CENTERIMAGE);
+    g.btnZoomIn = MakeButton(L"+", IDC_ZOOMIN);
+    g.btnFit = MakeButton(L"폭 맞춤", IDC_FIT);
+    g.btnSync = MakeButton(L"← 원고 / PDF →", IDC_SYNC);
+    g.btnOpenPdf = MakeButton(L"PDF 열기", IDC_OPENPDF);
+
+    g.pdf.Create(g.hwnd, IDC_PDF);
+    g.status = CreateWindowExW(0, STATUSCLASSNAMEW, L"", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, g.hwnd,
+                               (HMENU)IDC_STATUS, g.inst, nullptr);
+    SetWindowTheme(g.status, L"", L"");  // unthemed so the background colour applies
+    SendMessageW(g.status, SB_SETBKCOLOR, 0, theme::Strip);
+
+    ApplyFonts();
+}
+
+static void Layout() {
+    if (!g.status) return;
+    RECT rc;
+    GetClientRect(g.hwnd, &rc);
+    SendMessageW(g.status, WM_SIZE, 0, 0);
+    RECT sr;
+    GetWindowRect(g.status, &sr);
+    int statusH = sr.bottom - sr.top;
+    int parts[] = {std::max(100, (int)rc.right - S(300)), std::max(150, (int)rc.right - S(150)), -1};
+    SendMessageW(g.status, SB_SETPARTS, 3, (LPARAM)parts);
+
+    int pad = S(6), btnH = S(30), top = S(8);
+    int toolbarH = btnH + 2 * top;
+    g.toolbarH = toolbarH;
+    g.toolbarSeps.clear();
+    int x = S(10);
+    auto place = [&](HWND h, int w, int height = 0) {
+        // combo boxes size their own edit field; centre them vertically
+        int y = height ? top + (btnH - S(24)) / 2 : top;
+        MoveWindow(h, x, y, w, height ? height : btnH, TRUE);
+        x += w + pad;
+    };
+    auto sep = [&]() {
+        x += S(6);
+        g.toolbarSeps.push_back(x);
+        x += S(6) + 1;
+    };
+    place(g.btnCompile, S(100));
+    place(g.chkAuto, S(104));
+    sep();
+    place(g.lblEngine, S(30));
+    place(g.cbEngine, S(104), S(200));
+    place(g.lblMain, S(74));
+    place(g.cbMain, S(180), S(300));
+    sep();
+    place(g.btnBold, S(32));
+    place(g.btnItalic, S(32));
+    place(g.btnMath, S(32));
+    place(g.btnInsert, S(76));
+
+    int y0 = toolbarH, y1 = rc.bottom - statusH;
+    int sideW = S(g.sideW96);
+    int pdfW = std::max(S(240), std::min(S(g.pdfW96), (int)rc.right - sideW - S(320)));
+    int splitW = S(6);
+    int pdfX = rc.right - pdfW;
+    int editX = sideW, editW = std::max(0, pdfX - splitW - sideW);
+    g.splitter = {pdfX - splitW, y0, pdfX, y1};
+    g.sideRect = {0, y0, sideW, y1};
+
+    int issuesH = g.showIssues ? S(150) : 0;
+    int tabH = g.tabs.PreferredHeight();
+    g.pdfBarRect = {pdfX, y0, (LONG)rc.right, y0 + tabH};
+
+    // sidebar: headers line up with the tab strip
+    int headH = tabH, innerW = sideW - 1, padL = S(14);
+    int avail = y1 - y0;
+    int filesH = std::max(S(80), avail * 50 / 100 - headH);
+    MoveWindow(g.lblFiles, padL, y0, innerW - padL - S(34), headH, TRUE);
+    MoveWindow(g.btnNewFile, innerW - S(32), y0 + (headH - S(24)) / 2, S(24), S(24), TRUE);
+    MoveWindow(g.files, S(4), y0 + headH, innerW - S(4), filesH, TRUE);
+    int oy = y0 + headH + filesH;
+    MoveWindow(g.lblOutline, padL, oy, innerW - padL, headH, TRUE);
+    MoveWindow(g.outline, 0, oy + headH, innerW, std::max(0, y1 - oy - headH), TRUE);
+    MoveWindow(g.tabs.Hwnd(), editX, y0, editW, tabH, TRUE);
+    MoveWindow(g.editor.Hwnd(), editX, y0 + tabH, editW, std::max(0, avail - issuesH - tabH), TRUE);
+    ShowWindow(g.issues, g.showIssues ? SW_SHOW : SW_HIDE);
+    if (g.showIssues) {
+        MoveWindow(g.issues, editX, y1 - issuesH, editW, issuesH, TRUE);
+        int rest = editW - S(52) - S(120) - GetSystemMetrics(SM_CXVSCROLL) - S(6);
+        ListView_SetColumnWidth(g.issues, 0, S(52));
+        ListView_SetColumnWidth(g.issues, 1, S(120));
+        ListView_SetColumnWidth(g.issues, 2, std::max(S(200), rest));
+    }
+
+    int pbH = S(26), pbY = y0 + (tabH - pbH) / 2;  // PDF toolbar lines up with the tab strip
+    x = pdfX + S(4);
+    auto placePdf = [&](HWND h, int w) {
+        MoveWindow(h, x, pbY, w, pbH, TRUE);
+        x += w + S(4);
+    };
+    placePdf(g.btnZoomOut, S(28));
+    placePdf(g.lblZoom, S(78));
+    placePdf(g.btnZoomIn, S(28));
+    placePdf(g.btnFit, S(64));
+    int right = rc.right - S(4);
+    MoveWindow(g.btnOpenPdf, right - S(72), pbY, S(72), pbH, TRUE);
+    MoveWindow(g.btnSync, right - S(72) - S(4) - S(120), pbY, S(120), pbH, TRUE);
+    int pdfTop = y0 + tabH;
+    MoveWindow(g.pdf.Hwnd(), pdfX, pdfTop, pdfW, std::max(0, y1 - pdfTop), TRUE);
+    InvalidateRect(g.hwnd, &g.splitter, TRUE);
+}
+
+// ------------------------------------------------------------------ commands
+
+static void OnCommand(int id, int code, HWND ctl) {
+    if (id >= ID_SNIP_BASE && id < ID_SNIP_BASE + (int)(sizeof(kSnippets) / sizeof(kSnippets[0]))) {
+        g.editor.InsertTemplate(kSnippets[id - ID_SNIP_BASE].tpl);
+        return;
+    }
+    switch (id) {
+    case IDC_COMPILE:
+    case ID_BUILD_COMPILE: Compile(); break;
+    case IDC_ENGINE:
+        if (code == CBN_SELCHANGE) {
+            g.engine = (int)SendMessageW(g.cbEngine, CB_GETCURSEL, 0, 0);
+            UpdateMenuChecks();
+            g.editor.Focus();
+        }
+        break;
+    case ID_BUILD_XE:
+    case ID_BUILD_LUA:
+    case ID_BUILD_PDF:
+        g.engine = id - ID_BUILD_XE;
+        UpdateMenuChecks();
+        break;
+    case IDC_MAIN:
+        if (code == CBN_SELCHANGE) {
+            int i = (int)SendMessageW(g.cbMain, CB_GETCURSEL, 0, 0);
+            wchar_t buf[1024] = L"";
+            if (i >= 0) SendMessageW(g.cbMain, CB_GETLBTEXT, i, (LPARAM)buf);
+            // Manual choice: open that document so the active tab and the target agree.
+            if (buf[0] && g.mainRel != buf) OpenFile(buf, 0, true);
+            else g.editor.Focus();
+        }
+        break;
+    case IDC_AUTO:
+        g.autoCompile = SendMessageW(g.chkAuto, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        UpdateMenuChecks();
+        break;
+    case ID_BUILD_AUTO:
+        g.autoCompile = !g.autoCompile;
+        UpdateMenuChecks();
+        break;
+    case ID_BUILD_LOG:
+        if (FileExists(MainLog())) ShellExecuteW(g.hwnd, L"open", L"notepad.exe", QuoteArg(MainLog()).c_str(), nullptr, SW_SHOW);
+        else SetStatus(L"로그 파일이 아직 없습니다");
+        break;
+    case ID_BUILD_CLEAN:
+        if (!g.mainRel.empty()) {
+            g.pdf.Clear();
+            DeleteTree(MainBuildDir());
+            g.issueList.clear();
+            RefreshIssueList();
+            ApplyIssueMarksToEditor();
+            SetStatus(L".build 폴더를 정리했습니다");
+        }
+        break;
+    case IDC_BOLD:
+    case ID_FMT_BOLD: g.editor.Wrap(L"\\textbf{", L"}"); break;
+    case IDC_ITALIC:
+    case ID_FMT_ITALIC: g.editor.Wrap(L"\\emph{", L"}"); break;
+    case IDC_MATH:
+    case ID_FMT_MATH: g.editor.Wrap(L"$", L"$"); break;
+    case IDC_INSERT: {
+        RECT r;
+        GetWindowRect(g.btnInsert, &r);
+        TrackPopupMenu(g.snippetMenu, TPM_LEFTALIGN | TPM_TOPALIGN, r.left, r.bottom, 0, g.hwnd, nullptr);
+        break;
+    }
+    case ID_EDIT_UNDO: g.editor.Undo(); break;
+    case ID_EDIT_REDO: g.editor.Redo(); break;
+    case ID_EDIT_CUT: g.editor.Cut(); break;
+    case ID_EDIT_COPY: g.editor.Copy(); break;
+    case ID_EDIT_PASTE: g.editor.Paste(); break;
+    case ID_EDIT_SELALL: g.editor.SelectAll(); break;
+    case ID_EDIT_FIND: ShowFind(false); break;
+    case ID_EDIT_REPLACE: ShowFind(true); break;
+    case ID_EDIT_FINDNEXT: FindAgain(true); break;
+    case ID_EDIT_FINDPREV: FindAgain(false); break;
+    case ID_EDIT_COMMENT: g.editor.ToggleComment(); break;
+    case ID_EDIT_COMPLETE: g.editor.ShowCompletion(true); break;
+    case ID_FILE_NEW: NewFile(); break;
+    case ID_FILE_OPENFOLDER: {
+        if (!ConfirmDiscard()) break;
+        std::wstring dir = PickFolder(g.workspace);
+        if (!dir.empty()) OpenWorkspace(dir, L"main.tex");
+        break;
+    }
+    case ID_FILE_SAVE:
+        if (SaveAll()) {
+            SetStatus(L"모두 저장했습니다");
+            if (g.autoCompile) Compile();
+        }
+        break;
+    case ID_FILE_ADDIMAGE: ImportFiles(PickImages()); break;
+    case ID_FILE_REFRESH: LoadFiles(); break;
+    case ID_FILE_EXPLORER: ShellExecuteW(g.hwnd, L"open", g.workspace.c_str(), nullptr, nullptr, SW_SHOW); break;
+    case ID_FILE_EXIT: SendMessageW(g.hwnd, WM_CLOSE, 0, 0); break;
+    case ID_FILE_CLOSETAB:
+        if (!g.current.empty()) CloseTab(g.current);
+        break;
+    case ID_TAB_NEXT: CycleTab(1); break;
+    case ID_TAB_PREV: CycleTab(-1); break;
+    case IDC_SYNC:
+    case ID_VIEW_SYNC: SyncToPdf(); break;
+    case IDC_ZOOMIN:
+    case ID_VIEW_ZOOMIN: g.pdf.ZoomIn(); UpdateZoomLabel(); break;
+    case IDC_ZOOMOUT:
+    case ID_VIEW_ZOOMOUT: g.pdf.ZoomOut(); UpdateZoomLabel(); break;
+    case IDC_FIT:
+    case ID_VIEW_FIT: g.pdf.ZoomFit(); UpdateZoomLabel(); break;
+    case ID_EDIT_FOLDALL: g.editor.FoldAll(false); break;
+    case ID_EDIT_UNFOLDALL: g.editor.FoldAll(true); break;
+    case ID_VIEW_ANNOT:
+        g.editor.SetAnnotationsVisible(!g.editor.AnnotationsVisible());
+        UpdateMenuChecks();
+        break;
+    case ID_VIEW_ISSUES:
+        g.showIssues = !g.showIssues;
+        UpdateMenuChecks();
+        Layout();
+        break;
+    case IDC_OPENPDF:
+    case ID_VIEW_OPENPDF:
+        if (!g.mainRel.empty() && FileExists(MainPdf())) ShellExecuteW(g.hwnd, L"open", MainPdf().c_str(), nullptr, nullptr, SW_SHOW);
+        else SetStatus(L"PDF가 아직 없습니다 — 먼저 컴파일하세요");
+        break;
+    case IDC_NEWFILE: NewFile(); break;
+    case IDC_OUTLINE:
+        if (code == LBN_SELCHANGE) {
+            int i = (int)SendMessageW(g.outline, LB_GETCURSEL, 0, 0);
+            if (i >= 0 && i < (int)g.outlineLines.size()) g.editor.JumpToLine(g.outlineLines[i]);
+        }
+        break;
+    case ID_HELP_KEYS:
+        MessageBoxW(g.hwnd,
+                    L"Ctrl+Enter / F5\t저장 후 컴파일\n"
+                    L"Ctrl+S\t\t모두 저장\n"
+                    L"Ctrl+J\t\t커서 위치를 PDF에서 보기\n"
+                    L"PDF 더블클릭\t해당 원고 위치로 이동\n"
+                    L"Ctrl+B / I / M\t굵게 / 강조 / 인라인 수식\n"
+                    L"Ctrl+/\t\t주석 토글\n"
+                    L"Ctrl+Space\t자동 완성 (\\명령, \\begin, \\ref, \\cite)\n"
+                    L"Tab / Shift+Tab\t들여쓰기 / 내어쓰기\n"
+                    L"Ctrl+F, F3, Ctrl+H\t찾기, 다음 찾기, 바꾸기\n"
+                    L"Ctrl+휠, Ctrl+= / -\tPDF 확대 / 축소\n"
+                    L"Ctrl+0\t\tPDF 폭 맞춤\n"
+                    L"Ctrl+W\t\t탭 닫기\n"
+                    L"Ctrl+Tab / Ctrl+Shift+Tab\t다음 / 이전 탭\n"
+                    L"파일 목록 클릭\t미리보기 탭 (두 번 클릭하면 고정)\n"
+                    L"Alt+0 / Alt+Shift+0\t모두 접기 / 펼치기\n"
+                    L"Alt+드래그\t사각형(세로) 선택\n"
+                    L"Ctrl+클릭\t여러 곳에 커서 추가\n"
+                    L"Ctrl+D\t\t현재 줄 복제\n"
+                    L"Ctrl+휠 (원고)\t글자 크기 조절\n"
+                    L"F8\t\t문제 패널 보이기/숨기기",
+                    L"단축키", MB_OK | MB_ICONINFORMATION);
+        break;
+    case ID_HELP_ABOUT:
+        MessageBoxW(g.hwnd,
+                    (std::wstring(L"TeX 조판기 1.0\n\n네이티브 Windows LaTeX 편집기 (C++ / Win32)\n\n") +
+                     L"latexmk:\t" + (g.latexmk.empty() ? L"(없음)" : g.latexmk) + L"\nsynctex:\t" +
+                     (g.synctex.empty() ? L"(없음)" : g.synctex) + L"\nGhostscript:\t" + (g.gs.empty() ? L"(없음)" : g.gs) +
+                     L"\n작업 폴더:\t" + g.workspace)
+                        .c_str(),
+                    L"정보", MB_OK | MB_ICONINFORMATION);
+        break;
+    }
+    (void)ctl;
+}
+
+static int TreeFileIndex(HTREEITEM item) {
+    if (!item) return -1;
+    TVITEMW it = {};
+    it.mask = TVIF_PARAM;
+    it.hItem = item;
+    if (!TreeView_GetItem(g.files, &it)) return -1;
+    return (int)it.lParam;  // >= 0 file index, < 0 folder
+}
+
+static LRESULT OnTreeNotify(NMHDR* hdr) {
+    switch (hdr->code) {
+    case TVN_SELCHANGEDW: {
+        if (g.treeBusy) return 0;
+        NMTREEVIEWW* nm = (NMTREEVIEWW*)hdr;
+        int i = (int)nm->itemNew.lParam;
+        if (i >= 0 && i < (int)g.fileList.size() && g.fileList[i].text) OpenFile(g.fileList[i].rel);  // preview tab
+        return 0;
+    }
+    case NM_DBLCLK: {
+        int i = TreeFileIndex(TreeView_GetSelection(g.files));
+        if (i < 0 || i >= (int)g.fileList.size()) return 0;  // folders toggle by themselves
+        if (g.fileList[i].text) OpenFile(g.fileList[i].rel, 0, true);  // pinned tab
+        else InsertGraphics(g.fileList[i].rel);
+        return 1;
+    }
+    case NM_RCLICK: {
+        POINT pt;
+        GetCursorPos(&pt);
+        TVHITTESTINFO hit = {};
+        hit.pt = pt;
+        ScreenToClient(g.files, &hit.pt);
+        HTREEITEM item = TreeView_HitTest(g.files, &hit);
+        int i = TreeFileIndex(item);
+        TreeContextMenu(i, pt);
+        return 1;
+    }
+    case TVN_ITEMEXPANDEDW: {
+        NMTREEVIEWW* nm = (NMTREEVIEWW*)hdr;
+        int i = (int)nm->itemNew.lParam;
+        if (i < 0) {
+            const std::wstring& path = g.folderPaths[-1 - i];
+            if (nm->action & TVE_COLLAPSE) g.collapsedFolders.insert(path);
+            else g.collapsedFolders.erase(path);
+        }
+        return 0;
+    }
+    case NM_CUSTOMDRAW: {
+        NMTVCUSTOMDRAW* cd = (NMTVCUSTOMDRAW*)hdr;
+        if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+        if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+            int i = (int)cd->nmcd.lItemlParam;
+            if (i >= 0 && i < (int)g.fileList.size()) {
+                const FileEntry& f = g.fileList[i];
+                if (f.rel == g.mainRel) cd->clrText = theme::AccentDark;   // compile target
+                else if (!f.text) cd->clrText = theme::Muted;              // images etc.
+            }
+            return CDRF_NEWFONT;
+        }
+        return CDRF_DODEFAULT;
+    }
+    }
+    return 0;
+}
+
+static LRESULT OnNotify(NMHDR* hdr) {
+    if (hdr->hwndFrom == g.files) return OnTreeNotify(hdr);
+    if (hdr->hwndFrom != g.issues) return 0;
+    if (hdr->code == NM_CUSTOMDRAW) {
+        NMLVCUSTOMDRAW* cd = (NMLVCUSTOMDRAW*)hdr;
+        switch (cd->nmcd.dwDrawStage) {
+        case CDDS_PREPAINT: return CDRF_NOTIFYITEMDRAW;
+        case CDDS_ITEMPREPAINT: return CDRF_NOTIFYSUBITEMDRAW;
+        case CDDS_ITEMPREPAINT | CDDS_SUBITEM: {
+            size_t i = (size_t)cd->nmcd.lItemlParam;
+            COLORREF c = theme::Text;
+            if (cd->iSubItem == 0 && i < g.issueList.size()) {
+                IssueType t = g.issueList[i].type;
+                c = t == IssueType::Error ? theme::Error : t == IssueType::Warning ? theme::Warn : theme::Info;
+            } else if (cd->iSubItem == 1) {
+                c = theme::Muted;
+            }
+            cd->clrText = c;
+            return CDRF_NEWFONT;
+        }
+        }
+        return CDRF_DODEFAULT;
+    }
+    if (hdr->code == NM_CLICK || hdr->code == NM_DBLCLK || hdr->code == LVN_ITEMACTIVATE) {
+        int sel = ListView_GetNextItem(g.issues, -1, LVNI_SELECTED);
+        if (sel < 0) return 0;
+        LVITEMW item = {};
+        item.mask = LVIF_PARAM;
+        item.iItem = sel;
+        ListView_GetItem(g.issues, &item);
+        size_t i = (size_t)item.lParam;
+        if (i >= g.issueList.size()) return 0;
+        const Issue& it = g.issueList[i];
+        std::wstring target = !it.file.empty() && g.buffers.count(it.file) ? it.file : (it.file.empty() ? g.mainRel : L"");
+        if (!target.empty() && g.buffers.count(target)) OpenFile(target, it.line);
+    }
+    return 0;
+}
+
+// ------------------------------------------------------------------ window procedure
+
+static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        g.hwnd = h;
+        g.dpi = (int)GetDpiForWindow(h);
+        {
+            // Windows 11: tint the title bar to match the toolbar.
+            COLORREF caption = theme::Chrome, text = theme::Text, border = theme::Border;
+            DwmSetWindowAttribute(h, 35 /*DWMWA_CAPTION_COLOR*/, &caption, sizeof(caption));
+            DwmSetWindowAttribute(h, 36 /*DWMWA_TEXT_COLOR*/, &text, sizeof(text));
+            DwmSetWindowAttribute(h, 34 /*DWMWA_BORDER_COLOR*/, &border, sizeof(border));
+        }
+        BuildMenu();
+        CreateControls();
+        {
+            MENUINFO mi = {sizeof(mi)};
+            mi.fMask = MIM_BACKGROUND;
+            mi.hbrBack = g.brChrome;
+            SetMenuInfo(g.menu, &mi);
+            DrawMenuBar(h);
+        }
+        g.editor.onModifiedChanged = [](bool modified) {
+            auto it = g.buffers.find(g.current);
+            if (it == g.buffers.end() || it->second.dirty == modified) return;
+            it->second.dirty = modified;
+            g.tabs.SetDirty(g.current, modified);
+            RefreshFileListBox();
+            UpdateTitle();
+        };
+        g.editor.onChange = [] {
+            g.tabs.Pin(g.tabs.Find(g.current));  // editing a preview tab keeps it open
+            SetTimer(g.hwnd, TIMER_OUTLINE, 500, nullptr);
+            if (g.autoCompile) SetTimer(g.hwnd, TIMER_AUTO, 1500, nullptr);
+        };
+        g.editor.onCaretMove = [] {
+            int line, col;
+            g.editor.GetCaret(line, col);
+            std::wstring t = Format(L"줄 %d, 열 %d", line, col);
+            SetStatusPart(1, t);
+        };
+        g.editor.getLabels = CollectLabels;
+        g.editor.getCiteKeys = CollectCiteKeys;
+        g.pdf.onDoubleClick = SyncFromPdf;
+        g.pdf.onPageChanged = [](int cur, int total) {
+            std::wstring t = total ? Format(L"%d / %d쪽", cur, total) : L"";
+            SetStatusPart(2, t);
+            UpdateZoomLabel();
+        };
+        g.pdf.onStatus = [](const std::wstring& m, bool) { SetStatus(m); };
+        g.tabs.onActivate = [](std::wstring rel) { OpenFile(rel); };
+        g.tabs.onClose = [](std::wstring rel) { CloseTab(rel); };
+        g.tabs.onContextMenu = TabContextMenu;
+        DragAcceptFiles(h, TRUE);
+        return 0;
+    }
+    case WM_SIZE:
+        Layout();
+        return 0;
+    case WM_GETMINMAXINFO: {
+        MINMAXINFO* mm = (MINMAXINFO*)lp;
+        mm->ptMinTrackSize = {S(860), S(520)};
+        return 0;
+    }
+    case WM_DPICHANGED: {
+        g.dpi = HIWORD(wp);
+        RECT* r = (RECT*)lp;
+        ApplyFonts();
+        g.editor.OnDpiChanged();
+        SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        Layout();
+        return 0;
+    }
+    case WM_COMMAND:
+        OnCommand(LOWORD(wp), HIWORD(wp), (HWND)lp);
+        return 0;
+    case WM_NOTIFY:
+        return OnNotify((NMHDR*)lp);
+    case WM_TIMER:
+        if (wp == TIMER_AUTO) {
+            KillTimer(h, TIMER_AUTO);
+            Compile();
+        } else if (wp == TIMER_OUTLINE) {
+            KillTimer(h, TIMER_OUTLINE);
+            RefreshOutline();
+            // Typing \documentclass (or a % !TEX root line) retargets compilation right away.
+            SetCompileTarget(ResolveTarget(g.current));
+        }
+        return 0;
+    case WM_APP_COMPILED:
+        OnCompiled((CompileJob*)lp);
+        return 0;
+    case WM_SETCURSOR: {
+        POINT pt;
+        GetCursorPos(&pt);
+        ScreenToClient(h, &pt);
+        if ((HWND)wp == h && PtInRect(&g.splitter, pt)) {
+            SetCursor(LoadCursor(nullptr, IDC_SIZEWE));
+            return TRUE;
+        }
+        break;
+    }
+    case WM_LBUTTONDOWN: {
+        POINT pt = {(short)LOWORD(lp), (short)HIWORD(lp)};
+        if (PtInRect(&g.splitter, pt)) {
+            g.dragging = true;
+            SetCapture(h);
+        }
+        return 0;
+    }
+    case WM_MOUSEMOVE:
+        if (g.dragging) {
+            RECT rc;
+            GetClientRect(h, &rc);
+            int x = (short)LOWORD(lp);
+            int w = rc.right - x - S(3);
+            g.pdfW96 = std::max(240, MulDiv(w, 96, g.dpi));
+            Layout();
+        }
+        return 0;
+    case WM_LBUTTONUP:
+        if (g.dragging) {
+            g.dragging = false;
+            ReleaseCapture();
+        }
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        RECT rc;
+        GetClientRect(h, &rc);
+        auto fill = [dc](RECT r, COLORREF c) {
+            HBRUSH b = CreateSolidBrush(c);
+            FillRect(dc, &r, b);
+            DeleteObject(b);
+        };
+        FillRect(dc, &ps.rcPaint, g.brChrome);
+        // toolbar: bottom hairline and group separators
+        fill({0, g.toolbarH - 1, rc.right, g.toolbarH}, theme::Border);
+        for (int x : g.toolbarSeps) fill({x, S(14), x + 1, g.toolbarH - S(14)}, theme::Border);
+        // sidebar with a right hairline
+        RECT side = g.sideRect;
+        FillRect(dc, &side, g.brSidebar);
+        fill({side.right - 1, side.top, side.right, side.bottom}, theme::Border);
+        // PDF toolbar strip (continues the tab strip)
+        FillRect(dc, &g.pdfBarRect, g.brStrip);
+        fill({g.pdfBarRect.left, g.pdfBarRect.bottom - 1, g.pdfBarRect.right, g.pdfBarRect.bottom}, theme::Border);
+        // splitter: a thin line, accent while dragging
+        RECT sp = g.splitter;
+        FillRect(dc, &sp, g.brChrome);
+        int cx = (sp.left + sp.right) / 2;
+        fill({cx, sp.top, cx + 1, sp.bottom}, g.dragging ? theme::Accent : theme::Border);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN: {
+        HDC dc = (HDC)wp;
+        HWND ctl = (HWND)lp;
+        SetBkMode(dc, TRANSPARENT);
+        bool header = ctl == g.lblFiles || ctl == g.lblOutline;
+        SetTextColor(dc, header || ctl == g.lblEngine || ctl == g.lblMain || ctl == g.lblZoom ? theme::Muted : theme::Text);
+        COLORREF bg = BackgroundOf(ctl);
+        SetBkColor(dc, bg);
+        return (LRESULT)(bg == theme::Sidebar ? g.brSidebar : bg == theme::Strip ? g.brStrip : g.brChrome);
+    }
+    case WM_CTLCOLORLISTBOX:
+        if ((HWND)lp == g.outline) {
+            SetBkColor((HDC)wp, theme::Sidebar);
+            return (LRESULT)g.brSidebar;
+        }
+        break;
+    case WM_MEASUREITEM: {
+        MEASUREITEMSTRUCT* m = (MEASUREITEMSTRUCT*)lp;
+        if (m->CtlID == IDC_OUTLINE) {
+            m->itemHeight = S(26);
+            return TRUE;
+        }
+        break;
+    }
+    case WM_DRAWITEM: {
+        DRAWITEMSTRUCT* d = (DRAWITEMSTRUCT*)lp;
+        if (d->CtlType == ODT_BUTTON) DrawButton(d);
+        else if (d->CtlID == IDC_OUTLINE) DrawOutlineItem(d);
+        return TRUE;
+    }
+    case WM_DROPFILES: {
+        HDROP drop = (HDROP)wp;
+        UINT n = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+        std::vector<std::wstring> paths;
+        for (UINT i = 0; i < n; i++) {
+            wchar_t buf[MAX_PATH * 2];
+            if (DragQueryFileW(drop, i, buf, MAX_PATH * 2)) paths.push_back(buf);
+        }
+        DragFinish(drop);
+        if (paths.size() == 1 && DirExists(paths[0])) {
+            if (ConfirmDiscard()) OpenWorkspace(paths[0], L"main.tex");
+        } else {
+            ImportFiles(paths);
+        }
+        return 0;
+    }
+    case WM_CLOSE:
+        if (!ConfirmDiscard()) return 0;
+        DestroyWindow(h);
+        return 0;
+    case WM_DESTROY: {
+        WINDOWPLACEMENT wpl = {sizeof(wpl)};
+        GetWindowPlacement(h, &wpl);
+        RECT r = wpl.rcNormalPosition;
+        IniSet(L"x", std::to_wstring(r.left));
+        IniSet(L"y", std::to_wstring(r.top));
+        IniSet(L"w", std::to_wstring(r.right - r.left));
+        IniSet(L"h", std::to_wstring(r.bottom - r.top));
+        IniSet(L"maximized", wpl.showCmd == SW_SHOWMAXIMIZED ? L"1" : L"0");
+        IniSet(L"engine", std::to_wstring(g.engine));
+        IniSet(L"auto", g.autoCompile ? L"1" : L"0");
+        IniSet(L"pdfWidth", std::to_wstring(g.pdfW96));
+        IniSet(L"issues", g.showIssues ? L"1" : L"0");
+        IniSet(L"annotations", g.editor.AnnotationsVisible() ? L"1" : L"0");
+        IniSet(L"main", g.mainRel);
+        SaveTabState();
+        IniSet(L"workspace", g.workspace);
+        g.pdf.Clear();  // release GDI+ bitmaps and temp files before GDI+ shuts down
+        PostQuitMessage(0);
+        return 0;
+    }
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+// ------------------------------------------------------------------ startup
+
+static void LocateTools() {
+    g.latexmk = FindOnPath(L"latexmk.exe");
+    g.synctex = FindOnPath(L"synctex.exe");
+    std::vector<std::wstring> candidates;
+    if (!g.latexmk.empty()) {
+        std::wstring root = DirName(DirName(DirName(g.latexmk)));  // ...\texlive\2026
+        candidates.push_back(JoinPath(root, L"tlpkg\\tlgs\\bin\\gswin64c.exe"));
+        candidates.push_back(JoinPath(root, L"tlpkg\\tlgs\\bin\\gswin32c.exe"));
+    }
+    for (auto& c : candidates) {
+        if (!FileExists(c)) continue;
+        g.gs = c;
+        // TeX Live's private Ghostscript ships its init files outside the DLL; point it there
+        // (this is what TeX Live's own rungs wrapper does). Inherited by the gs child process.
+        std::wstring tlgs = DirName(DirName(c));
+        std::wstring lib = JoinPath(tlgs, L"Resource\\Init") + L";" + JoinPath(tlgs, L"lib") + L";" +
+                           JoinPath(tlgs, L"kanji") + L";" + JoinPath(tlgs, L"Resource\\Font");
+        SetEnvironmentVariableW(L"GS_LIB", lib.c_str());
+        break;
+    }
+    if (g.gs.empty()) g.gs = FindOnPath(L"gswin64c.exe");
+    if (g.gs.empty()) g.gs = FindOnPath(L"gswin32c.exe");
+    if (g.gs.empty()) g.gs = FindOnPath(L"mgs.exe");  // MiKTeX
+    g.pdf.SetGhostscript(g.gs);
+}
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
+    g.inst = inst;
+    OleInitialize(nullptr);
+    INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_WIN95_CLASSES | ICC_STANDARD_CLASSES | ICC_BAR_CLASSES};
+    InitCommonControlsEx(&icc);
+    Gdiplus::GdiplusStartupInput gsi;
+    ULONG_PTR gdiToken = 0;
+    Gdiplus::GdiplusStartup(&gdiToken, &gsi, nullptr);
+
+    // Unwrapped TeX log lines make error parsing reliable (inherited by latexmk).
+    SetEnvironmentVariableW(L"max_print_line", L"10000");
+    SetEnvironmentVariableW(L"error_line", L"254");
+    SetEnvironmentVariableW(L"half_error_line", L"238");
+
+    wchar_t appdata[MAX_PATH];
+    SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appdata);
+    std::wstring settingsDir = JoinPath(appdata, L"TeXJopan");
+    EnsureDir(settingsDir);
+    g.settingsPath = JoinPath(settingsDir, L"settings.ini");
+    g.engine = std::max(0, std::min(2, IniGetInt(L"engine", 0)));
+    g.autoCompile = IniGetInt(L"auto", 0) != 0;
+    g.pdfW96 = IniGetInt(L"pdfWidth", 560);
+    g.showIssues = IniGetInt(L"issues", 1) != 0;
+
+    PdfView::Register(inst);
+    TabBar::Register(inst);
+    Editor::Register(inst);
+
+    WNDCLASSEXW wc = {sizeof(wc)};
+    wc.lpfnWndProc = MainProc;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hIcon = LoadIcon(inst, MAKEINTRESOURCE(1));
+    if (!wc.hIcon) wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
+    wc.hbrBackground = CreateSolidBrush(theme::Chrome);
+    wc.lpszClassName = kMainClass;
+    RegisterClassExW(&wc);
+
+    // First run: 90% of the primary work area (physical pixels, since we are per-monitor DPI aware).
+    RECT work;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    int sysDpi = (int)GetDpiForSystem();
+    int defW = std::min((int)(work.right - work.left) * 9 / 10, MulDiv(1500, sysDpi, 96));
+    int defH = std::min((int)(work.bottom - work.top) * 9 / 10, MulDiv(920, sysDpi, 96));
+    int x = IniGetInt(L"x", work.left + (work.right - work.left - defW) / 2);
+    int y = IniGetInt(L"y", work.top + (work.bottom - work.top - defH) / 2);
+    int w = IniGetInt(L"w", defW), hgt = IniGetInt(L"h", defH);
+    HWND hwnd = CreateWindowExW(0, kMainClass, kAppName, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y, w, hgt, nullptr,
+                                nullptr, inst, nullptr);
+    if (!hwnd) return 1;
+
+    LocateTools();
+    UpdateMenuChecks();
+
+    // Workspace: command line (folder or .tex file) > last used > ./workspace next to the exe.
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    std::wstring ws, preferMain;
+    if (argc > 1) {
+        std::wstring a = FullPath(argv[1]);
+        if (DirExists(a)) ws = a;
+        else if (FileExists(a) && ExtOf(a) == L"tex") {
+            ws = DirName(a);
+            preferMain = BaseName(a);
+        }
+    }
+    LocalFree(argv);
+    if (ws.empty()) {
+        std::wstring last = IniGet(L"workspace", L"");
+        if (!last.empty() && DirExists(last)) ws = last;
+    }
+    if (ws.empty()) {
+        for (auto cand : {JoinPath(ExeDir(), L"workspace"), JoinPath(DirName(ExeDir()), L"workspace")})
+            if (DirExists(cand)) { ws = cand; break; }
+    }
+    if (ws.empty()) {
+        wchar_t docs[MAX_PATH];
+        SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, 0, docs);
+        ws = JoinPath(docs, L"TeXJopan");
+        EnsureDir(ws);
+    }
+
+    g.editor.SetAnnotationsVisible(IniGetInt(L"annotations", 1) != 0);
+    UpdateMenuChecks();
+    ShowWindow(hwnd, IniGetInt(L"maximized", 0) ? SW_SHOWMAXIMIZED : show);
+    UpdateWindow(hwnd);
+    OpenWorkspace(ws, preferMain);
+    if (g.latexmk.empty())
+        SetStatus(L"latexmk를 찾지 못했습니다 — TeX Live 또는 MiKTeX를 설치하세요");
+    else if (g.gs.empty())
+        SetStatus(L"Ghostscript를 찾지 못해 PDF 미리보기를 쓸 수 없습니다 (컴파일은 가능)");
+
+    MSG m;
+    while (GetMessageW(&m, nullptr, 0, 0)) {
+        bool inFind = g.findDlg && (m.hwnd == g.findDlg || IsChild(g.findDlg, m.hwnd));
+        if (inFind) {
+            // F3 / Shift+F3 keep working while the find dialog has focus.
+            if (m.message == WM_KEYDOWN && m.wParam == VK_F3 && TranslateAcceleratorW(hwnd, g.accel, &m)) continue;
+            if (IsDialogMessageW(g.findDlg, &m)) continue;
+        }
+        if (TranslateAcceleratorW(hwnd, g.accel, &m)) continue;
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+    Gdiplus::GdiplusShutdown(gdiToken);
+    OleUninitialize();
+    return (int)m.wParam;
+}

@@ -1,0 +1,48 @@
+#pragma code_page(65001)
+#include <winuser.h>
+#include "resource.h"
+
+1 RT_MANIFEST "app.manifest"
+
+IDD_FIND DIALOGEX 0, 0, 276, 98
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "찾기 / 바꾸기"
+FONT 9, "Malgun Gothic", 400, 0, 0x81
+BEGIN
+    LTEXT           "찾을 내용(&N):", -1, 7, 9, 48, 8
+    EDITTEXT        IDC_FIND_WHAT, 58, 7, 144, 13, ES_AUTOHSCROLL
+    LTEXT           "바꿀 내용(&P):", -1, 7, 27, 48, 8
+    EDITTEXT        IDC_REPLACE_WITH, 58, 25, 144, 13, ES_AUTOHSCROLL
+    AUTOCHECKBOX    "대/소문자 구분(&C)", IDC_MATCHCASE, 7, 46, 74, 10
+    AUTOCHECKBOX    "단어 단위(&W)", IDC_WHOLEWORD, 84, 46, 58, 10
+    AUTOCHECKBOX    "정규식(&X)", IDC_REGEX, 146, 46, 56, 10
+    LTEXT           "", IDC_FIND_STATUS, 7, 62, 195, 28
+    DEFPUSHBUTTON   "다음 찾기(&F)", IDC_FINDNEXT, 208, 6, 62, 14
+    PUSHBUTTON      "이전 찾기(&B)", IDC_FINDPREV, 208, 23, 62, 14
+    PUSHBUTTON      "바꾸기(&R)", IDC_REPLACE, 208, 40, 62, 14
+    PUSHBUTTON      "모두 바꾸기(&A)", IDC_REPLACEALL, 208, 57, 62, 14
+    PUSHBUTTON      "닫기", IDCANCEL, 208, 77, 62, 14
+END
+
+1 VERSIONINFO
+FILEVERSION 1,1,0,0
+PRODUCTVERSION 1,1,0,0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "041204B0"
+    BEGIN
+      VALUE "FileDescription", "TeX Jopan LaTeX Editor"
+      VALUE "ProductName", "TeX Jopan"
+      VALUE "FileVersion", "1.1.0"
+      VALUE "ProductVersion", "1.1.0"
+      VALUE "OriginalFilename", "TeXJopan.exe"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0412, 1200
+  END
+END
