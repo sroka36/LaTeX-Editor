@@ -4,6 +4,9 @@
 
 1 RT_MANIFEST "app.manifest"
 
+// application icon (16-256 px, sky-blue TeX logo)
+1 ICON "app.ico"
+
 IDD_FIND DIALOGEX 0, 0, 276, 98
 STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "찾기 / 바꾸기"

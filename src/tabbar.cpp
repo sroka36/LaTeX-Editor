@@ -83,6 +83,12 @@ void TabBar::SetFont(HFONT font) {
     Layout();
 }
 
+void TabBar::SetImageList(HIMAGELIST images, std::function<int(const std::wstring&)> iconFor) {
+    m_images = images;
+    m_iconFor = std::move(iconFor);
+    Invalidate();
+}
+
 int TabBar::PreferredHeight() const {
     TEXTMETRICW tm = {};
     HDC dc = GetDC(m_hwnd);
@@ -280,11 +286,17 @@ void TabBar::Paint(HDC hdc) {
         fill({r.right - 1, r.top + (active ? 0 : S(6)), r.right, r.bottom - (active ? 0 : S(6))}, C_BORDER);
 
         int x = r.left + S(10);
-        // file-type icon
-        SelectObject(mem, m_iconFont);
-        SetTextColor(mem, IconColor(t.rel));
-        RECT ir = {x, r.top, x + S(16), r.bottom};
-        DrawTextW(mem, L"", 1, &ir, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        // file-type icon (shared with the file tree)
+        if (m_images && m_iconFor) {
+            int iw = S(16), ih = S(16);
+            ImageList_GetIconSize(m_images, &iw, &ih);
+            ImageList_Draw(m_images, m_iconFor(t.rel), mem, x, (r.top + r.bottom - ih) / 2 + S(1), ILD_NORMAL);
+        } else {
+            SelectObject(mem, m_iconFont);
+            SetTextColor(mem, IconColor(t.rel));
+            RECT ir = {x, r.top, x + S(16), r.bottom};
+            DrawTextW(mem, L"", 1, &ir, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
         x += S(16) + S(6);
 
         RECT close = CloseRect(i);

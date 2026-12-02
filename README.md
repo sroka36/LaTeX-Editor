@@ -36,12 +36,18 @@ build.cmd
 - Scintilla 기반 편집기: LaTeX 구문 강조, 줄 번호, 한글 인라인 입력(조합 중인 글자를 본문에 바로 표시)
 - VS Code식 문서 탭: 파일 목록에서 한 번 클릭하면 미리보기 탭(기울임체, 다음 파일로 대체됨),
   두 번 클릭하거나 내용을 고치면 고정 탭. 수정 중이면 ● 표시(마우스를 올리면 ×), 끌어서 순서 변경,
-  가운데 클릭으로 닫기, 우클릭 메뉴(다른 탭 닫기·주 문서로 설정·경로 복사·탐색기에서 보기).
+  가운데 클릭으로 닫기, 우클릭 메뉴(다른 탭 닫기·컴파일 대상으로 설정·경로 복사·탐색기에서 보기).
   탭마다 실행 취소 기록과 커서·스크롤 위치가 따로 유지되고, 다시 실행하면 열려 있던 탭이 복원됩니다.
 - 접기: `\section`류와 `\begin…\end` 단위 (Alt+0 모두 접기, Alt+Shift+0 모두 펼치기)
 - 컴파일 오류를 원고 줄 아래에 상자로 표시, 줄 번호 옆 표시 점, 물결 밑줄
 - 괄호 짝 강조, 들여쓰기 안내선, 다중 커서(Ctrl+클릭), 사각형 선택(Alt+드래그), Ctrl+휠 글자 크기
-- 자동 완성: `\명령`, `\begin{환경}`(`\end{}`까지 자동 삽입), `\ref{}`·`\eqref{}`(레이블), `\cite{}`(.bib 키)
+- 자동 완성
+  - `\명령`: 내장 약 450개 + 프로젝트의 `\newcommand` 정의(인자 수만큼 `{}`) + 문서에서 쓰는 명령
+  - `\begin{` / `\end{`: 환경 약 80개 + `\newtheorem`·`\newenvironment`, `\end{`는 지금 열린 환경을 맨 위에
+  - 인자: `\ref{}` 레이블, `\cite{}` .bib 키, `\usepackage{}`·`\documentclass{}`·`\bibliographystyle{}`
+    (TeX Live에 설치된 전체 목록), `\input{}`·`\includegraphics{}`·`\bibliography{}` 작업 폴더 파일,
+    `\setmainhangulfont{}` 등 설치된 글꼴, `\textcolor{}` 색 이름, `\usetheme{}`, `\usetikzlibrary{}` 등
+  - Ctrl+Space: 일반 단어도 문서에 나온 단어로 완성
 - 찾기/바꾸기: 대소문자 구분, 단어 단위, 정규식(`\1` 같은 역참조로 바꾸기 가능)
 - 자동 들여쓰기, Tab/Shift+Tab 들여쓰기, Ctrl+/ 주석 토글
 - latexmk 컴파일 (XeLaTeX / LuaLaTeX / pdfLaTeX), 백그라운드 실행, 입력 멈추면 자동 컴파일

@@ -3,6 +3,7 @@
 #include <commctrl.h>
 #include <algorithm>
 #include <regex>
+#include <set>
 
 #include "Scintilla.h"
 #include "SciLexer.h"
@@ -44,34 +45,98 @@ static intptr_t Alpha(COLORREF c, int a) { return (intptr_t)(c | ((COLORREF)a <<
 
 // ------------------------------------------------------------------ completion data
 
+// '#' marks where the caret goes after insertion.
 static const wchar_t* kCommands[] = {
-    L"section{#}", L"subsection{#}", L"subsubsection{#}", L"paragraph{#}", L"chapter{#}", L"part{#}",
-    L"textbf{#}", L"textit{#}", L"emph{#}", L"underline{#}", L"texttt{#}", L"textsc{#}", L"textsf{#}",
-    L"label{#}", L"ref{#}", L"eqref{#}", L"pageref{#}", L"cite{#}", L"footnote{#}", L"url{#}", L"href{#}{}",
-    L"includegraphics[width=\\linewidth]{#}", L"caption{#}", L"centering", L"begin{#}", L"end{#}", L"item ",
-    L"frac{#}{}", L"sqrt{#}", L"sum_{#}^{}", L"int_{#}^{}", L"prod_{#}^{}", L"lim_{#}", L"infty", L"partial",
-    L"alpha", L"beta", L"gamma", L"delta", L"epsilon", L"varepsilon", L"theta", L"lambda", L"mu", L"pi", L"rho",
-    L"sigma", L"tau", L"phi", L"varphi", L"chi", L"psi", L"omega", L"Gamma", L"Delta", L"Theta", L"Lambda",
-    L"Sigma", L"Phi", L"Omega", L"left(", L"right)", L"cdot", L"cdots", L"ldots", L"times", L"leq", L"geq",
-    L"neq", L"approx", L"equiv", L"to", L"rightarrow", L"Rightarrow", L"leftrightarrow", L"in", L"subset",
-    L"cup", L"cap", L"forall", L"exists", L"mathbb{#}", L"mathrm{#}", L"mathbf{#}", L"mathcal{#}", L"text{#}",
-    L"operatorname{#}", L"quad", L"qquad", L"hspace{#}", L"vspace{#}", L"newpage", L"clearpage", L"noindent",
-    L"par", L"linebreak", L"medskip", L"bigskip", L"tableofcontents", L"listoffigures", L"listoftables",
-    L"maketitle", L"title{#}", L"author{#}", L"date{#}", L"usepackage{#}", L"usepackage[#]{}",
-    L"documentclass{#}", L"documentclass[#]{}", L"input{#}", L"include{#}", L"hline", L"toprule", L"midrule",
-    L"bottomrule", L"cmidrule{#}", L"multicolumn{#}{}{}", L"multirow{#}{}{}", L"tiny", L"scriptsize",
-    L"footnotesize", L"small", L"normalsize", L"large", L"Large", L"LARGE", L"huge", L"Huge", L"textwidth",
-    L"linewidth", L"baselineskip", L"setmainhangulfont{#}", L"setsanshangulfont{#}", L"setmonohangulfont{#}",
-    L"setmainfont{#}", L"setsansfont{#}", L"newcommand{#}{}", L"renewcommand{#}{}", L"bibliography{#}",
-    L"bibliographystyle{#}", L"printbibliography", L"addbibresource{#}", L"appendix", L"textsuperscript{#}",
-    L"textsubscript{#}", L"today", L"thanks{#}", L"geometry{#}", L"setlength{#}{}",
+    // document structure
+    L"documentclass{#}", L"documentclass[#]{}", L"usepackage{#}", L"usepackage[#]{}", L"begin{#}", L"end{#}",
+    L"part{#}", L"chapter{#}", L"section{#}", L"subsection{#}", L"subsubsection{#}", L"paragraph{#}",
+    L"subparagraph{#}", L"section*{#}", L"subsection*{#}", L"chapter*{#}", L"appendix", L"frontmatter",
+    L"mainmatter", L"backmatter", L"tableofcontents", L"listoffigures", L"listoftables", L"maketitle",
+    L"title{#}", L"author{#}", L"date{#}", L"thanks{#}", L"today", L"input{#}", L"include{#}", L"includeonly{#}",
+    L"label{#}", L"ref{#}", L"eqref{#}", L"pageref{#}", L"autoref{#}", L"cref{#}", L"Cref{#}", L"nameref{#}",
+    L"footnote{#}", L"footnotemark", L"footnotetext{#}", L"marginpar{#}", L"caption{#}", L"caption[#]{}",
+    L"cite{#}", L"citep{#}", L"citet{#}", L"citeauthor{#}", L"citeyear{#}", L"parencite{#}", L"textcite{#}",
+    L"autocite{#}", L"footcite{#}", L"nocite{#}", L"bibliography{#}", L"bibliographystyle{#}",
+    L"addbibresource{#}", L"printbibliography", L"url{#}", L"href{#}{}", L"hypersetup{#}",
+    // definitions
+    L"newcommand{#}{}", L"renewcommand{#}{}", L"providecommand{#}{}", L"newenvironment{#}{}{}",
+    L"renewenvironment{#}{}{}", L"newtheorem{#}{}", L"DeclareMathOperator{#}{}", L"setlength{#}{}",
+    L"addtolength{#}{}", L"setcounter{#}{}", L"addtocounter{#}{}", L"stepcounter{#}", L"newcounter{#}",
+    L"definecolor{#}{}{}", L"graphicspath{{#}}", L"geometry{#}", L"pagestyle{#}", L"thispagestyle{#}",
+    L"pagenumbering{#}", L"linespread{#}",
+    // text formatting
+    L"textbf{#}", L"textit{#}", L"textsl{#}", L"textsc{#}", L"texttt{#}", L"textsf{#}", L"textrm{#}",
+    L"textmd{#}", L"textup{#}", L"textnormal{#}", L"emph{#}", L"underline{#}", L"uline{#}", L"sout{#}",
+    L"textsuperscript{#}", L"textsubscript{#}", L"textcolor{#}{}", L"color{#}", L"colorbox{#}{}",
+    L"fcolorbox{#}{}{}", L"highlight{#}", L"mbox{#}", L"makebox{#}", L"fbox{#}", L"framebox{#}", L"parbox{#}{}",
+    L"raisebox{#}{}", L"rotatebox{#}{}", L"scalebox{#}{}", L"resizebox{#}{}{}", L"phantom{#}", L"hphantom{#}",
+    L"vphantom{#}", L"bfseries", L"itshape", L"slshape", L"scshape", L"ttfamily", L"sffamily", L"rmfamily",
+    L"mdseries", L"upshape", L"normalfont", L"tiny", L"scriptsize", L"footnotesize", L"small", L"normalsize",
+    L"large", L"Large", L"LARGE", L"huge", L"Huge", L"fontsize{#}{}", L"selectfont", L"LaTeX", L"TeX",
+    L"LaTeXe", L"ldots", L"dots", L"textbackslash", L"textasciitilde", L"textbullet", L"textendash",
+    L"textemdash", L"textdegree", L"copyright", L"S", L"P", L"dag", L"ddag",
+    // layout
+    L"newpage", L"clearpage", L"cleardoublepage", L"pagebreak", L"nopagebreak", L"linebreak", L"newline",
+    L"noindent", L"indent", L"par", L"smallskip", L"medskip", L"bigskip", L"vspace{#}", L"vspace*{#}",
+    L"hspace{#}", L"hspace*{#}", L"vfill", L"hfill", L"dotfill", L"hrulefill", L"rule{#}{}", L"centering",
+    L"raggedright", L"raggedleft", L"item ", L"item[#]", L"includegraphics{#}",
+    L"includegraphics[width=\\linewidth]{#}", L"textwidth", L"linewidth", L"textheight", L"columnwidth",
+    L"paperwidth", L"paperheight", L"baselineskip", L"parindent", L"parskip", L"tabcolsep", L"arraystretch",
+    // tables
+    L"hline", L"cline{#}", L"toprule", L"midrule", L"bottomrule", L"cmidrule{#}", L"addlinespace",
+    L"multicolumn{#}{}{}", L"multirow{#}{}{}", L"makecell{#}", L"rowcolor{#}", L"cellcolor{#}",
+    // math: structures
+    L"frac{#}{}", L"dfrac{#}{}", L"tfrac{#}{}", L"cfrac{#}{}", L"sqrt{#}", L"sqrt[#]{}", L"binom{#}{}",
+    L"dbinom{#}{}", L"sum_{#}^{}", L"prod_{#}^{}", L"coprod", L"int_{#}^{}", L"iint", L"iiint", L"oint",
+    L"lim_{#}", L"limsup", L"liminf", L"sup", L"inf", L"max", L"min", L"arg", L"det", L"exp", L"log", L"ln",
+    L"lg", L"sin", L"cos", L"tan", L"sec", L"csc", L"cot", L"arcsin", L"arccos", L"arctan", L"sinh", L"cosh",
+    L"tanh", L"gcd", L"deg", L"dim", L"ker", L"Pr", L"bmod", L"pmod{#}", L"overline{#}", L"underline{#}",
+    L"overbrace{#}", L"underbrace{#}", L"overset{#}{}", L"underset{#}{}", L"stackrel{#}{}", L"xrightarrow{#}",
+    L"xleftarrow{#}", L"hat{#}", L"widehat{#}", L"tilde{#}", L"widetilde{#}", L"bar{#}", L"vec{#}", L"dot{#}",
+    L"ddot{#}", L"check{#}", L"breve{#}", L"acute{#}", L"grave{#}", L"mathbb{#}", L"mathbf{#}", L"mathrm{#}",
+    L"mathit{#}", L"mathsf{#}", L"mathtt{#}", L"mathcal{#}", L"mathfrak{#}", L"mathscr{#}", L"boldsymbol{#}",
+    L"bm{#}", L"text{#}", L"operatorname{#}", L"left(", L"right)", L"left[", L"right]", L"left\\{",
+    L"right\\}", L"left|", L"right|", L"left.", L"right.", L"big", L"Big", L"bigg", L"Bigg", L"bigl", L"bigr",
+    L"displaystyle", L"textstyle", L"scriptstyle", L"limits", L"nolimits", L"tag{#}", L"notag", L"nonumber",
+    L"intertext{#}", L"substack{#}", L"quad", L"qquad", L"enspace",
+    // math: symbols
+    L"cdot", L"cdots", L"vdots", L"ddots", L"times", L"div", L"pm", L"mp", L"ast", L"star", L"circ",
+    L"bullet", L"oplus", L"ominus", L"otimes", L"odot", L"wedge", L"vee", L"leq", L"geq", L"le", L"ge",
+    L"leqslant", L"geqslant", L"neq", L"ne", L"approx", L"equiv", L"sim", L"simeq", L"cong", L"propto",
+    L"ll", L"gg", L"prec", L"succ", L"subset", L"subseteq", L"supset", L"supseteq", L"in", L"notin", L"ni",
+    L"cup", L"cap", L"bigcup", L"bigcap", L"setminus", L"emptyset", L"varnothing", L"forall", L"exists",
+    L"nexists", L"neg", L"lnot", L"land", L"lor", L"implies", L"impliedby", L"iff", L"to", L"gets", L"mapsto",
+    L"rightarrow", L"leftarrow", L"Rightarrow", L"Leftarrow", L"leftrightarrow", L"Leftrightarrow",
+    L"longrightarrow", L"Longrightarrow", L"longleftarrow", L"longmapsto", L"uparrow", L"downarrow",
+    L"hookrightarrow", L"rightharpoonup", L"infty", L"partial", L"nabla", L"hbar", L"ell", L"Re", L"Im",
+    L"aleph", L"prime", L"angle", L"perp", L"parallel", L"mid", L"nmid", L"triangle", L"square",
+    L"blacksquare", L"Box", L"checkmark", L"therefore", L"because", L"langle", L"rangle", L"lfloor",
+    L"rfloor", L"lceil", L"rceil", L"lvert", L"rvert", L"lVert", L"rVert", L"vert", L"Vert", L"backslash",
+    // Greek
+    L"alpha", L"beta", L"gamma", L"delta", L"epsilon", L"varepsilon", L"zeta", L"eta", L"theta", L"vartheta",
+    L"iota", L"kappa", L"lambda", L"mu", L"nu", L"xi", L"pi", L"varpi", L"rho", L"varrho", L"sigma",
+    L"varsigma", L"tau", L"upsilon", L"phi", L"varphi", L"chi", L"psi", L"omega", L"Gamma", L"Delta",
+    L"Theta", L"Lambda", L"Xi", L"Pi", L"Sigma", L"Upsilon", L"Phi", L"Psi", L"Omega",
+    // fonts (kotex / fontspec)
+    L"setmainhangulfont{#}", L"setsanshangulfont{#}", L"setmonohangulfont{#}", L"setmainfont{#}",
+    L"setsansfont{#}", L"setmonofont{#}", L"fontspec{#}", L"newfontfamily{#}{}", L"hangulfontspec{#}",
+    // beamer / tikz / misc
+    L"frametitle{#}", L"framesubtitle{#}", L"pause", L"alert{#}", L"usetheme{#}", L"usecolortheme{#}",
+    L"usefonttheme{#}", L"institute{#}", L"titlepage", L"tikz{#}", L"usetikzlibrary{#}", L"draw ", L"node ",
+    L"fill ", L"path ", L"coordinate ", L"lipsum", L"blindtext", L"todo{#}", L"verb|#|", L"lstinline|#|",
+    L"si{#}", L"SI{#}{}", L"qty{#}{}", L"unit{#}",
 };
 static const wchar_t* kEnvironments[] = {
-    L"document", L"itemize", L"enumerate", L"description", L"equation", L"equation*", L"align", L"align*",
-    L"gather", L"gather*", L"multline", L"split", L"cases", L"figure", L"table", L"tabular", L"tabularx",
-    L"center", L"flushleft", L"flushright", L"quote", L"quotation", L"verbatim", L"minipage", L"abstract",
-    L"theorem", L"lemma", L"definition", L"proof", L"matrix", L"pmatrix", L"bmatrix", L"array",
-    L"thebibliography", L"titlepage",
+    L"document", L"abstract", L"itemize", L"enumerate", L"description", L"equation", L"equation*", L"align",
+    L"align*", L"alignat", L"alignat*", L"gather", L"gather*", L"multline", L"multline*", L"flalign",
+    L"flalign*", L"split", L"cases", L"dcases", L"subequations", L"array", L"matrix", L"pmatrix", L"bmatrix",
+    L"Bmatrix", L"vmatrix", L"Vmatrix", L"smallmatrix", L"figure", L"figure*", L"table", L"table*", L"tabular",
+    L"tabular*", L"tabularx", L"longtable", L"subfigure", L"subtable", L"wrapfigure", L"minipage", L"center",
+    L"flushleft", L"flushright", L"quote", L"quotation", L"verse", L"verbatim", L"verbatim*", L"lstlisting",
+    L"minted", L"theorem", L"lemma", L"proposition", L"corollary", L"definition", L"example", L"remark",
+    L"proof", L"thebibliography", L"titlepage", L"appendices", L"frame", L"block", L"alertblock",
+    L"exampleblock", L"columns", L"column", L"tikzpicture", L"scope", L"axis", L"multicols", L"comment",
+    L"landscape", L"tcolorbox", L"algorithm", L"algorithmic", L"list",
 };
 
 template <class T, class KeyFn>
@@ -144,7 +209,9 @@ HWND Editor::Create(HWND parent, int id) {
     Call(SCI_AUTOCSETIGNORECASE, 1);
     Call(SCI_AUTOCSETCHOOSESINGLE, 0);
     Call(SCI_AUTOCSETCANCELATSTART, 1);
-    Call(SCI_AUTOCSETMAXHEIGHT, 10);
+    Call(SCI_AUTOCSETMAXHEIGHT, 12);
+    Call(SCI_AUTOCSETMAXWIDTH, 60);
+    Call(SCI_AUTOCSETTYPESEPARATOR, 0);  // '?' may legitimately appear in items
 
     // annotations (compile errors shown under the line)
     Call(SCI_ANNOTATIONSETVISIBLE, ANNOTATION_BOXED);
@@ -644,12 +711,59 @@ int Editor::ReplaceAll(const std::wstring& what, const std::wstring& with, bool 
 
 void Editor::ShowCompletion(bool explicitRequest) { UpdateCompletion(explicitRequest); }
 
+// Name part of a command spec: "section*{#}" -> "section*", "left(" -> "left".
+static std::wstring SpecName(const std::wstring& s) {
+    size_t i = 0;
+    while (i < s.size() && (IsAsciiAlpha(s[i]) || s[i] == L'*' || s[i] == L'@')) i++;
+    return s.substr(0, i);
+}
+
+// Innermost \begin{...} that is still open at the end of `text` (comments ignored).
+static std::wstring OpenEnvironment(const std::wstring& text) {
+    std::vector<std::wstring> stack;
+    size_t i = 0, n = text.size();
+    while (i < n) {
+        wchar_t c = text[i];
+        if (c == L'%') {
+            size_t e = text.find(L'\n', i);
+            i = e == std::wstring::npos ? n : e + 1;
+            continue;
+        }
+        if (c == L'\\') {
+            bool isBegin = text.compare(i + 1, 6, L"begin{") == 0, isEnd = text.compare(i + 1, 4, L"end{") == 0;
+            if (isBegin || isEnd) {
+                // a valid name followed directly by '}' (an unfinished \begin{xy is ignored)
+                size_t s = i + (isBegin ? 7 : 5), e = s;
+                while (e < n && (iswalnum(text[e]) || text[e] == L'*' || text[e] == L'@' || text[e] == L'-')) e++;
+                if (e >= n || text[e] != L'}' || e == s) {
+                    i = e;
+                    continue;
+                }
+                std::wstring name = text.substr(s, e - s);
+                if (isBegin) stack.push_back(name);
+                else
+                    for (size_t k = stack.size(); k-- > 0;)
+                        if (stack[k] == name) { stack.resize(k); break; }
+                i = e + 1;
+                continue;
+            }
+            i += 2;  // skip escaped char such as \%
+            continue;
+        }
+        i++;
+    }
+    return stack.empty() ? std::wstring() : stack.back();
+}
+
+static void AddCommandItem(std::vector<Editor::Completion>&, const std::wstring&);
+
 void Editor::UpdateCompletion(bool explicitRequest) {
-    static const std::wregex reRef(LR"(\\(?:ref|eqref|autoref|cref|Cref|pageref|nameref|vref)\{([^}]*)$)");
-    static const std::wregex reCite(
-        LR"(\\(?:cite|citep|citet|parencite|textcite|autocite|footcite|nocite)(?:\[[^\]]*\])*\{(?:[^}]*,\s*)?([^},\s]*)$)");
-    static const std::wregex reBegin(LR"(\\begin\{([A-Za-z*]*)$)");
+    // \command being typed
     static const std::wregex reCmd(LR"(\\([A-Za-z]+)$)");
+    // inside the {...} argument of \command[opt]{...
+    static const std::wregex reArg(LR"(\\([A-Za-z]+\*?)\s*(?:\[[^\]]*\]\s*)*\{([^{}\\]*)$)");
+    // plain word before the caret (explicit Ctrl+Space only)
+    static const std::wregex reWord(LR"(([\w가-힣]+)$)");
 
     if (Call(SCI_GETREADONLY) || Call(SCI_GETSELECTIONEMPTY) == 0) {
         Call(SCI_AUTOCCANCEL);
@@ -662,39 +776,78 @@ void Editor::UpdateCompletion(bool explicitRequest) {
     std::wstring typed;
     m_items.clear();
     auto self = [](const std::wstring& s) { return s; };
-    if (std::regex_search(before, m, reRef)) {
+
+    if (std::regex_search(before, m, reCmd)) {
+        // the project's own \newcommand definitions first, then built-ins, then other commands it uses
         typed = m[1].str();
-        for (auto& l : Rank(getLabels ? getLabels() : std::vector<std::wstring>(), typed, self))
-            m_items.push_back({l, l, -1, 2});
-    } else if (std::regex_search(before, m, reCite)) {
-        typed = m[1].str();
-        for (auto& k : Rank(getCiteKeys ? getCiteKeys() : std::vector<std::wstring>(), typed, self))
-            m_items.push_back({k, k, -1, 2});
-    } else if (std::regex_search(before, m, reBegin)) {
-        typed = m[1].str();
-        std::vector<std::wstring> envs(std::begin(kEnvironments), std::end(kEnvironments));
-        for (auto& e : Rank(envs, typed, self)) m_items.push_back({e, e, -1, 1});
-    } else if (std::regex_search(before, m, reCmd)) {
-        typed = m[1].str();
-        std::vector<std::wstring> cmds(std::begin(kCommands), std::end(kCommands));
+        std::vector<std::wstring> cmds;
+        std::set<std::wstring> known;
+        auto add = [&](const std::wstring& c) {
+            std::wstring name = SpecName(c);
+            if (name != typed && known.insert(name).second) cmds.push_back(c);
+        };
+        DocSymbols doc;
+        if (getDocumentSymbols) doc = getDocumentSymbols();
+        for (auto& c : doc.definedCommands) add(c);
+        for (auto c : kCommands) add(c);
+        for (auto& c : doc.commands) add(c);
         auto key = [](const std::wstring& s) {
             size_t i = 0;
             while (i < s.size() && IsAsciiAlpha(s[i])) i++;
             return s.substr(0, i);
         };
-        for (auto& c : Rank(cmds, typed, key)) {
-            Completion it;
-            size_t hash = c.find(L'#');
-            it.insert = c;
-            if (hash != std::wstring::npos) it.insert.erase(hash, 1);
-            it.cursor = hash == std::wstring::npos ? -1 : (int)hash;
-            it.display = it.insert;
-            it.kind = 0;
-            m_items.push_back(it);
+        for (auto& c : Rank(cmds, typed, key)) AddCommandItem(m_items, c);
+    } else if (std::regex_search(before, m, reArg)) {
+        std::wstring cmd = m[1].str(), inner = m[2].str();
+        // comma-separated lists (\usepackage{a,b}, \cite{x,y}): complete the last entry
+        size_t comma = inner.find_last_of(L',');
+        typed = comma == std::wstring::npos ? inner : inner.substr(comma + 1);
+        size_t lead = typed.find_first_not_of(L' ');
+        typed = lead == std::wstring::npos ? std::wstring() : typed.substr(lead);
+        if (cmd == L"begin" || cmd == L"end") {
+            std::vector<std::wstring> envs;
+            std::set<std::wstring> seen;
+            if (cmd == L"end") {
+                std::wstring open = OpenEnvironment(Utf8ToWide(Range(0, pos)));
+                if (!open.empty() && seen.insert(open).second) envs.push_back(open);  // the one to close, first
+            }
+            for (auto e : kEnvironments)
+                if (seen.insert(e).second) envs.push_back(e);
+            if (getDocumentSymbols)
+                for (auto& e : getDocumentSymbols().environments)
+                    if (seen.insert(e).second) envs.push_back(e);
+            for (auto& e : Rank(envs, typed, self)) m_items.push_back({e, e, -1, cmd == L"begin" ? 1 : 3});
+        } else if (getArgumentItems) {
+            for (auto& v : Rank(getArgumentItems(cmd), typed, self)) m_items.push_back({v, v, -1, 2});
+        }
+    } else if (explicitRequest && std::regex_search(before, m, reWord)) {
+        // Ctrl+Space on an ordinary word: words already used in this document
+        typed = m[1].str();
+        std::wstring text = GetText();
+        std::set<std::wstring> words;
+        static const std::wregex reAll(LR"([\w가-힣]{3,})");
+        std::wstring lt = Lower(typed);
+        for (std::wsregex_iterator it(text.begin(), text.end(), reAll), e; it != e && words.size() < 2000; ++it) {
+            std::wstring w = it->str();
+            if (w != typed && StartsWith(Lower(w), lt)) words.insert(w);
+        }
+        for (auto& w : words) {
+            m_items.push_back({w, w, -1, 2});
+            if (m_items.size() >= 60) break;
         }
     }
     if (m_items.empty() ||
         (!explicitRequest && m_items.size() == 1 && m_items[0].insert == typed)) {
+        Call(SCI_AUTOCCANCEL);
+        return;
+    }
+    // the list is '\n'-separated, so an item must never contain a line break
+    m_items.erase(std::remove_if(m_items.begin(), m_items.end(),
+                                 [](const Completion& c) {
+                                     return c.display.empty() || c.display.find_first_of(L"\r\n") != std::wstring::npos;
+                                 }),
+                  m_items.end());
+    if (m_items.empty()) {
         Call(SCI_AUTOCCANCEL);
         return;
     }
@@ -706,6 +859,17 @@ void Editor::UpdateCompletion(bool explicitRequest) {
         list += WideToUtf8(m_items[i].display);
     }
     Call(SCI_AUTOCSHOW, typedU.size(), (intptr_t)list.c_str());
+}
+
+static void AddCommandItem(std::vector<Editor::Completion>& items, const std::wstring& spec) {
+    Editor::Completion it;
+    size_t hash = spec.find(L'#');
+    it.insert = spec;
+    if (hash != std::wstring::npos) it.insert.erase(hash, 1);
+    it.cursor = hash == std::wstring::npos ? -1 : (int)hash;
+    it.display = it.insert;
+    it.kind = 0;
+    items.push_back(it);
 }
 
 void Editor::AcceptCompletion(int index) {
@@ -724,6 +888,14 @@ void Editor::AcceptCompletion(int index) {
         Call(SCI_SETTARGETRANGE, m_compFrom, end);
         Call(SCI_REPLACETARGET, text.size(), (intptr_t)text.c_str());
         caret = m_compFrom + (intptr_t)(ins.size() + 2 + indent.size() + 2 + body.size());
+    } else if (it.kind == 3) {
+        // \end{name}: close the brace too
+        intptr_t end = pos;
+        bool hasBrace = Call(SCI_GETCHARAT, end) == '}';
+        std::string text = ins + "}";
+        Call(SCI_SETTARGETRANGE, m_compFrom, hasBrace ? end + 1 : end);
+        Call(SCI_REPLACETARGET, text.size(), (intptr_t)text.c_str());
+        caret = m_compFrom + (intptr_t)text.size();
     } else {
         Call(SCI_SETTARGETRANGE, m_compFrom, pos);
         Call(SCI_REPLACETARGET, ins.size(), (intptr_t)ins.c_str());
@@ -798,7 +970,10 @@ void Editor::OnNotify(void* p) {
         } else if (IsAsciiAlpha(ch) || ch == '{' || ch == ',') {
             UpdateCompletion(false);
         } else if (Call(SCI_AUTOCACTIVE)) {
-            Call(SCI_AUTOCCANCEL);
+            // Keep filtering while typing names like tikz-cd, images/fig.png, section*, 함초롬바탕;
+            // close on characters that end an argument or a word.
+            if (ch == '}' || ch == ' ' || ch == '\t' || ch == '\\' || ch == '$') Call(SCI_AUTOCCANCEL);
+            else UpdateCompletion(false);
         }
         break;
     }

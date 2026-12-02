@@ -11,8 +11,15 @@ public:
     std::function<void()> onChange;        // text changed by the user
     std::function<void()> onCaretMove;
     std::function<void(bool modified)> onModifiedChanged;  // left / returned to the last saved state
-    std::function<std::vector<std::wstring>()> getLabels;
-    std::function<std::vector<std::wstring>()> getCiteKeys;
+    // Completion sources supplied by the application.
+    struct DocSymbols {
+        std::vector<std::wstring> definedCommands;  // \newcommand etc.: "name" or "name{#}{}" ('#' = caret)
+        std::vector<std::wstring> commands;         // other commands used in the project
+        std::vector<std::wstring> environments;  // used or defined environments
+    };
+    // Candidates for the argument of \command{...} (labels, cite keys, packages, files, fonts, ...).
+    std::function<std::vector<std::wstring>(const std::wstring& command)> getArgumentItems;
+    std::function<DocSymbols()> getDocumentSymbols;
 
     struct LineIssue {
         int type = 0;  // 0 error, 1 warning
@@ -67,12 +74,13 @@ public:
 
     void OnDpiChanged();
 
-private:
     struct Completion {
         std::wstring display, insert;
         int cursor = -1;   // caret offset (in characters) inside insert, -1 = end
-        int kind = 0;      // 0 command, 1 environment, 2 plain word
+        int kind = 0;      // 0 command, 1 \begin environment, 2 plain word, 3 \end environment
     };
+
+private:
 
     static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
     LRESULT Handle(UINT, WPARAM, LPARAM);

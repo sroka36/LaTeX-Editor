@@ -1,5 +1,6 @@
 #pragma once
 #include "util.h"
+#include <commctrl.h>
 #include <functional>
 
 // VS Code-style document tab strip: file-type icon, name (italic while a
@@ -21,6 +22,8 @@ public:
     HWND Create(HWND parent, int id);
     HWND Hwnd() const { return m_hwnd; }
     void SetFont(HFONT font);
+    // File-type icons shared with the file tree; iconFor maps a path to an image index.
+    void SetImageList(HIMAGELIST images, std::function<int(const std::wstring&)> iconFor);
     int PreferredHeight() const;
 
     int Count() const { return (int)m_tabs.size(); }
@@ -54,6 +57,8 @@ private:
 
     HWND m_hwnd = nullptr;
     HWND m_tip = nullptr;
+    HIMAGELIST m_images = nullptr;
+    std::function<int(const std::wstring&)> m_iconFor;
     HFONT m_font = nullptr, m_fontItalic = nullptr, m_iconFont = nullptr, m_smallFont = nullptr;
     int m_dpi = 96;
     std::vector<Tab> m_tabs;

@@ -21,6 +21,8 @@
 #include <map>
 #include <regex>
 #include <set>
+#include <atomic>
+#include <cstring>
 namespace Gdiplus {
 using std::max;
 using std::min;
@@ -102,7 +104,7 @@ struct App {
     HINSTANCE inst = nullptr;
     HWND hwnd = nullptr;
     HWND status = nullptr, files = nullptr, outline = nullptr, issues = nullptr;
-    HWND btnCompile = nullptr, cbEngine = nullptr, cbMain = nullptr, chkAuto = nullptr;
+    HWND btnCompile = nullptr, cbEngine = nullptr, chkAuto = nullptr;
     HWND btnBold = nullptr, btnItalic = nullptr, btnMath = nullptr, btnInsert = nullptr;
     HWND btnZoomOut = nullptr, btnZoomIn = nullptr, btnFit = nullptr, btnSync = nullptr, btnOpenPdf = nullptr;
     HWND lblFiles = nullptr, lblOutline = nullptr, lblZoom = nullptr, lblMain = nullptr, lblEngine = nullptr;
@@ -278,31 +280,104 @@ static int IconFor(const std::wstring& rel) {
     return ICON_OTHER;
 }
 
-// Renders icon-font glyphs into a 32-bit alpha image list (crisp at any DPI, tinted per file type).
-static HIMAGELIST BuildIconList(int size) {
-    struct Glyph { wchar_t ch; COLORREF color; };
-    const Glyph glyphs[ICON_COUNT] = {
-        {0xE8B7, theme::IconFolder}, {0xE838, theme::IconFolder}, {0xE8A5, theme::IconTex}, {0xE8F1, theme::IconBib},
-        {0xE943, theme::IconSty},    {0xEB9F, theme::IconImage},  {0xEA90, theme::IconPdf}, {0xE8A5, theme::IconOther},
+// Paints one filled file-type icon (same family as the app icon) into a GDI+ surface of `size` px.
+static void PaintFileIcon(Gdiplus::Graphics& gr, int type, Gdiplus::REAL size) {
+    using namespace Gdiplus;
+    auto col = [](int r, int g, int b) { return Color(255, (BYTE)r, (BYTE)g, (BYTE)b); };
+    auto mix = [](Color c, Gdiplus::REAL t) {  // blend towards white
+        return Color(255, (BYTE)(c.GetR() + (255 - c.GetR()) * t), (BYTE)(c.GetG() + (255 - c.GetG()) * t),
+                     (BYTE)(c.GetB() + (255 - c.GetB()) * t));
     };
+    SolidBrush white(Color(255, 255, 255, 255));
+    StringFormat sf;
+    sf.SetAlignment(StringAlignmentCenter);
+    sf.SetLineAlignment(StringAlignmentCenter);
+
+    if (type == ICON_FOLDER || type == ICON_FOLDER_OPEN) {
+        REAL x = size * 0.06f, w = size * 0.88f;
+        PointF tab[] = {{x, size * 0.16f}, {x + size * 0.34f, size * 0.16f}, {x + size * 0.44f, size * 0.28f},
+                        {x, size * 0.28f}};
+        LinearGradientBrush back(PointF(0, size * 0.16f), PointF(0, size * 0.86f), col(0x5E, 0xAE, 0xEC),
+                                 col(0x2C, 0x7B, 0xC9));
+        gr.FillPolygon(&back, tab, 4);
+        gr.FillRectangle(&back, x, size * 0.26f, w, size * 0.60f);
+        if (type == ICON_FOLDER) {
+            LinearGradientBrush body(PointF(0, size * 0.34f), PointF(0, size * 0.86f), col(0x8C, 0xCD, 0xFA),
+                                     col(0x4B, 0xA0, 0xE8));
+            gr.FillRectangle(&body, x, size * 0.34f, w, size * 0.52f);
+        } else {
+            // open: front panel tilted forward
+            PointF front[] = {{x + size * 0.12f, size * 0.42f}, {x + w + size * 0.04f, size * 0.42f},
+                              {x + w - size * 0.06f, size * 0.86f}, {x, size * 0.86f}};
+            LinearGradientBrush body(PointF(0, size * 0.42f), PointF(0, size * 0.86f), col(0xA4, 0xD8, 0xFC),
+                                     col(0x55, 0xA9, 0xEC));
+            gr.FillPolygon(&body, front, 4);
+        }
+        return;
+    }
+
+    // document page with a folded corner, coloured per type
+    Color top, bottom;
+    switch (type) {
+    case ICON_TEX: top = col(0x5B, 0xB8, 0xF7); bottom = col(0x1D, 0x6C, 0xC2); break;
+    case ICON_BIB: top = col(0xF8, 0xC4, 0x5E); bottom = col(0xD0, 0x86, 0x14); break;
+    case ICON_STY: top = col(0xBE, 0x93, 0xEC); bottom = col(0x77, 0x42, 0xBE); break;
+    case ICON_IMAGE: top = col(0x52, 0xD6, 0xC1); bottom = col(0x11, 0x8C, 0x7C); break;
+    case ICON_PDF: top = col(0xF5, 0x8E, 0x8E); bottom = col(0xC4, 0x38, 0x38); break;
+    default: top = col(0xB9, 0xCB, 0xD9); bottom = col(0x6B, 0x84, 0x97); break;
+    }
+    REAL x = size * 0.14f, y = size * 0.03f, w = size * 0.72f, h = size * 0.94f, fold = size * 0.26f;
+    PointF page[] = {{x, y}, {x + w - fold, y}, {x + w, y + fold}, {x + w, y + h}, {x, y + h}};
+    LinearGradientBrush fill(PointF(0, y), PointF(0, y + h), top, bottom);
+    gr.FillPolygon(&fill, page, 5);
+    PointF ear[] = {{x + w - fold, y}, {x + w - fold, y + fold}, {x + w, y + fold}};
+    SolidBrush earBrush(mix(top, 0.6f));
+    gr.FillPolygon(&earBrush, ear, 3);
+
+    RectF body(x, y + h * 0.22f, w, h * 0.76f);
+    auto letter = [&](const wchar_t* text, const wchar_t* family, REAL em, int style) {
+        FontFamily ff(family);
+        Font f(&ff, em, style, UnitPixel);
+        gr.DrawString(text, -1, &f, body, &sf, &white);
+    };
+    switch (type) {
+    case ICON_TEX: letter(L"T", L"Georgia", h * 0.58f, FontStyleBold); break;
+    case ICON_BIB: letter(L"@", L"Segoe UI", h * 0.62f, FontStyleBold); break;
+    case ICON_STY: letter(L"{}", L"Consolas", h * 0.44f, FontStyleBold); break;
+    case ICON_PDF:
+        if (size >= 28) letter(L"PDF", L"Segoe UI", h * 0.25f, FontStyleBold);
+        else letter(L"P", L"Segoe UI", h * 0.50f, FontStyleBold);
+        break;
+    case ICON_IMAGE: {
+        // mountains and a sun
+        PointF hills[] = {{x + w * 0.12f, y + h * 0.84f}, {x + w * 0.40f, y + h * 0.50f},
+                          {x + w * 0.58f, y + h * 0.70f}, {x + w * 0.70f, y + h * 0.60f},
+                          {x + w * 0.90f, y + h * 0.84f}};
+        gr.FillPolygon(&white, hills, 5);
+        REAL r = w * 0.12f;
+        gr.FillEllipse(&white, x + w * 0.62f - r, y + h * 0.40f - r, 2 * r, 2 * r);
+        break;
+    }
+    default: {
+        // text lines
+        REAL lh = std::max<REAL>(1.0f, h * 0.06f);
+        for (int i = 0; i < 3; i++) {
+            REAL ly = y + h * (0.46f + 0.16f * i);
+            REAL lw = w * (i == 2 ? 0.40f : 0.62f);
+            gr.FillRectangle(&white, x + w * 0.18f, ly, lw, lh);
+        }
+        break;
+    }
+    }
+}
+
+// Renders the file-type icons into a 32-bit alpha image list (crisp at any DPI).
+static HIMAGELIST BuildIconList(int size) {
     HIMAGELIST il = ImageList_Create(size, size, ILC_COLOR32, ICON_COUNT, 0);
     HDC screen = GetDC(nullptr);
     HDC dc = CreateCompatibleDC(screen);
     ReleaseDC(nullptr, screen);
-    int fh = -size * 15 / 16;
-    HFONT font = CreateFontW(fh, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0,
-                             L"Segoe Fluent Icons");
-    HGDIOBJ oldFont = SelectObject(dc, font);
-    wchar_t face[LF_FACESIZE] = L"";
-    GetTextFaceW(dc, LF_FACESIZE, face);
-    if (wcscmp(face, L"Segoe Fluent Icons") != 0) {
-        SelectObject(dc, oldFont);
-        DeleteObject(font);
-        font = CreateFontW(fh, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0,
-                           L"Segoe MDL2 Assets");
-        oldFont = SelectObject(dc, font);
-    }
-    for (const Glyph& gl : glyphs) {
+    for (int idx = 0; idx < ICON_COUNT; idx++) {
         BITMAPINFO bi = {};
         bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
         bi.bmiHeader.biWidth = size;
@@ -311,28 +386,18 @@ static HIMAGELIST BuildIconList(int size) {
         bi.bmiHeader.biBitCount = 32;
         void* bits = nullptr;
         HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-        HGDIOBJ oldBmp = SelectObject(dc, bmp);
-        RECT r = {0, 0, size, size};
-        FillRect(dc, &r, (HBRUSH)GetStockObject(BLACK_BRUSH));
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, RGB(255, 255, 255));
-        DrawTextW(dc, &gl.ch, 1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        GdiFlush();
-        // white-on-black coverage -> premultiplied, tinted ARGB
-        BYTE* p = (BYTE*)bits;
-        for (int i = 0; i < size * size; i++, p += 4) {
-            BYTE a = std::max(p[0], std::max(p[1], p[2]));
-            p[0] = (BYTE)(GetBValue(gl.color) * a / 255);
-            p[1] = (BYTE)(GetGValue(gl.color) * a / 255);
-            p[2] = (BYTE)(GetRValue(gl.color) * a / 255);
-            p[3] = a;
+        memset(bits, 0, (size_t)size * size * 4);
+        {
+            Gdiplus::Bitmap gb(size, size, size * 4, PixelFormat32bppPARGB, (BYTE*)bits);
+            Gdiplus::Graphics gr(&gb);
+            gr.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            gr.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+            gr.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+            PaintFileIcon(gr, idx, (Gdiplus::REAL)size);
         }
-        SelectObject(dc, oldBmp);
         ImageList_Add(il, bmp, nullptr);
         DeleteObject(bmp);
     }
-    SelectObject(dc, oldFont);
-    DeleteObject(font);
     DeleteDC(dc);
     return il;
 }
@@ -395,10 +460,12 @@ static void BuildFileTree() {
         TVINSERTSTRUCTW ins = {};
         ins.hParent = folderItems[DirName(path)];
         ins.hInsertAfter = TVI_SORT;
-        ins.itemex.mask = TVIF_TEXT | TVIF_IMAGE | TVIF_SELECTEDIMAGE | TVIF_PARAM | TVIF_EXPANDEDIMAGE;
+        // The selected-item image ignores the expanded state, so both images are set explicitly
+        // (here and in TVN_ITEMEXPANDED) rather than relying on iExpandedImage.
+        int folderIcon = g.collapsedFolders.count(path) ? ICON_FOLDER : ICON_FOLDER_OPEN;
+        ins.itemex.mask = TVIF_TEXT | TVIF_IMAGE | TVIF_SELECTEDIMAGE | TVIF_PARAM;
         ins.itemex.pszText = (LPWSTR)label.c_str();
-        ins.itemex.iImage = ins.itemex.iSelectedImage = ICON_FOLDER;
-        ins.itemex.iExpandedImage = ICON_FOLDER_OPEN;
+        ins.itemex.iImage = ins.itemex.iSelectedImage = folderIcon;
         ins.itemex.lParam = -1 - (LPARAM)g.folderPaths.size();
         g.folderPaths.push_back(path);
         folderItems[path] = TreeView_InsertItem(g.files, &ins);
@@ -427,17 +494,41 @@ static void BuildFileTree() {
     RefreshFileListBox();
 }
 
+// The toolbar shows the compile target as a label (it follows the active tab).
 static void RefreshMainCombo() {
-    SendMessageW(g.cbMain, CB_RESETCONTENT, 0, 0);
-    int sel = -1, n = 0;
-    for (auto& f : g.fileList) {
-        if (!f.root) continue;
-        SendMessageW(g.cbMain, CB_ADDSTRING, 0, (LPARAM)f.rel.c_str());
-        if (f.rel == g.mainRel) sel = n;
-        n++;
+    if (g.lblMain) InvalidateRect(g.lblMain, nullptr, TRUE);
+}
+
+static void DrawTargetLabel(const DRAWITEMSTRUCT* d) {
+    RECT r = d->rcItem;
+    FillRect(d->hDC, &r, g.brChrome);
+    SetBkMode(d->hDC, TRANSPARENT);
+    int x = r.left + S(4);
+    HGDIOBJ old = SelectObject(d->hDC, g.uiFont);
+    SetTextColor(d->hDC, theme::Muted);
+    const wchar_t* caption = L"대상";
+    SIZE sz;
+    GetTextExtentPoint32W(d->hDC, caption, 2, &sz);
+    RECT cr = {x, r.top, x + sz.cx, r.bottom};
+    DrawTextW(d->hDC, caption, -1, &cr, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    x += sz.cx + S(8);
+    if (g.mainRel.empty()) {
+        SetTextColor(d->hDC, theme::Faint);
+        RECT tr = {x, r.top, r.right, r.bottom};
+        DrawTextW(d->hDC, L"없음", -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    } else {
+        if (g.treeImages) {
+            int iw = 16, ih = 16;
+            ImageList_GetIconSize(g.treeImages, &iw, &ih);
+            ImageList_Draw(g.treeImages, ICON_TEX, d->hDC, x, (r.top + r.bottom - ih) / 2, ILD_NORMAL);
+            x += iw + S(5);
+        }
+        SelectObject(d->hDC, g.boldFont);
+        SetTextColor(d->hDC, theme::AccentDark);
+        RECT tr = {x, r.top, r.right - S(2), r.bottom};
+        DrawTextW(d->hDC, BaseName(g.mainRel).c_str(), -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
     }
-    SendMessageW(g.cbMain, CB_SETCURSEL, sel, 0);
-    EnableWindow(g.cbMain, n > 0);
+    SelectObject(d->hDC, old);
 }
 
 static void LoadFiles() {
@@ -850,6 +941,278 @@ static std::vector<std::wstring> CollectCiteKeys() {
         for (std::wsregex_iterator i(t.begin(), t.end(), re), e; i != e; ++i) set.insert((*i)[1].str());
     }
     return std::vector<std::wstring>(set.begin(), set.end());
+}
+
+// ---- completion sources ----
+
+// Installed TeX packages/classes/styles (from TeX Live's ls-R) and fonts (from fc-list),
+// loaded once in the background at startup.
+static struct {
+    std::vector<std::wstring> sty, cls, bst, fonts;
+    std::atomic<bool> ready{false};
+} g_texdb;
+
+struct TexDbJob {
+    std::wstring lsR, fcList;
+};
+
+static DWORD WINAPI LoadTexDbThread(LPVOID p) {
+    TexDbJob* job = (TexDbJob*)p;
+    std::set<std::wstring> sty, cls, bst;
+    std::string raw;
+    if (!job->lsR.empty() && ReadFileBytes(job->lsR, raw)) {
+        size_t pos = 0;
+        while (pos < raw.size()) {
+            size_t e = raw.find('\n', pos);
+            if (e == std::string::npos) e = raw.size();
+            size_t len = e - pos;
+            if (len > 4 && raw[e - 1] == '\r') len--;
+            std::string name = raw.substr(pos, len);
+            auto ends = [&](const char* x) {
+                size_t n = strlen(x);
+                return name.size() > n && name.compare(name.size() - n, n, x) == 0;
+            };
+            if (ends(".sty")) sty.insert(Utf8ToWide(name.substr(0, name.size() - 4)));
+            else if (ends(".cls")) cls.insert(Utf8ToWide(name.substr(0, name.size() - 4)));
+            else if (ends(".bst")) bst.insert(Utf8ToWide(name.substr(0, name.size() - 4)));
+            pos = e + 1;
+        }
+    }
+    std::set<std::wstring> fonts;
+    if (!job->fcList.empty()) {
+        ProcResult r = RunProcess(job->fcList, L": family", L"", 60000);
+        std::wstring out = Utf8ToWide(r.output);
+        size_t pos = 0;
+        while (pos < out.size()) {
+            size_t e = out.find(L'\n', pos);
+            if (e == std::wstring::npos) e = out.size();
+            std::wstring line = out.substr(pos, e - pos);
+            size_t a = 0;
+            while (a <= line.size()) {  // "Malgun Gothic,맑은 고딕" -> both names
+                size_t b = line.find(L',', a);
+                if (b == std::wstring::npos) b = line.size();
+                std::wstring f = Trim(line.substr(a, b - a));
+                f = ReplaceAll(f, L"\\-", L"-");
+                if (!f.empty() && f[0] != L'.') fonts.insert(f);
+                a = b + 1;
+            }
+            pos = e + 1;
+        }
+    }
+    g_texdb.sty.assign(sty.begin(), sty.end());
+    g_texdb.cls.assign(cls.begin(), cls.end());
+    g_texdb.bst.assign(bst.begin(), bst.end());
+    g_texdb.fonts.assign(fonts.begin(), fonts.end());
+    g_texdb.ready.store(true, std::memory_order_release);
+    delete job;
+    return 0;
+}
+
+// curated names first, then everything installed
+static std::vector<std::wstring> WithInstalled(std::vector<std::wstring> curated, const std::vector<std::wstring>* installed) {
+    if (installed && g_texdb.ready.load(std::memory_order_acquire)) {
+        std::set<std::wstring> seen(curated.begin(), curated.end());
+        for (auto& s : *installed)
+            if (seen.insert(s).second) curated.push_back(s);
+    }
+    return curated;
+}
+
+static std::wstring RelFromDir(const std::wstring& fromDir, const std::wstring& target) {
+    auto split = [](const std::wstring& s) {
+        std::vector<std::wstring> v;
+        size_t a = 0;
+        while (a < s.size()) {
+            size_t b = s.find(L'/', a);
+            if (b == std::wstring::npos) b = s.size();
+            if (b > a) v.push_back(s.substr(a, b - a));
+            a = b + 1;
+        }
+        return v;
+    };
+    std::vector<std::wstring> f = split(fromDir), t = split(target);
+    size_t k = 0;
+    while (k < f.size() && k + 1 < t.size() && f[k] == t[k]) k++;
+    std::wstring r;
+    for (size_t i = k; i < f.size(); i++) r += L"../";
+    for (size_t i = k; i < t.size(); i++) r += t[i] + (i + 1 < t.size() ? L"/" : L"");
+    return r;
+}
+
+// Workspace files with one of `exts`, as paths relative to the compile target's folder.
+static std::vector<std::wstring> WorkspaceFiles(std::initializer_list<const wchar_t*> exts, bool dropExt) {
+    std::vector<std::wstring> out;
+    for (auto& f : g.fileList) {
+        std::wstring e = ExtOf(f.rel);
+        bool match = false;
+        for (auto x : exts) match = match || e == x;
+        if (!match || f.rel == g.mainRel) continue;
+        std::wstring r = RelFromDir(MainDirRel(), f.rel);
+        if (dropExt) r = r.substr(0, r.size() - e.size() - 1);
+        out.push_back(r);
+    }
+    return out;
+}
+
+static std::vector<std::wstring> ArgumentItems(const std::wstring& rawCmd) {
+    std::wstring cmd = rawCmd;
+    if (!cmd.empty() && cmd.back() == L'*') cmd.pop_back();
+    auto is = [&cmd](std::initializer_list<const wchar_t*> names) {
+        for (auto n : names)
+            if (cmd == n) return true;
+        return false;
+    };
+    if (is({L"ref", L"eqref", L"pageref", L"autoref", L"autopageref", L"cref", L"Cref", L"crefrange", L"vref",
+            L"nameref", L"labelcref", L"hyperref"}))
+        return CollectLabels();
+    if (is({L"cite", L"citep", L"citet", L"citealp", L"citealt", L"citeauthor", L"citeyear", L"parencite",
+            L"Parencite", L"textcite", L"Textcite", L"autocite", L"Autocite", L"footcite", L"supercite",
+            L"smartcite", L"fullcite", L"nocite", L"cites", L"Cite"}))
+        return CollectCiteKeys();
+    if (is({L"usepackage", L"RequirePackage"}))
+        return WithInstalled({L"amsmath", L"amssymb", L"amsthm", L"mathtools", L"graphicx", L"xcolor", L"hyperref",
+                              L"geometry", L"kotex", L"fontspec", L"booktabs", L"array", L"tabularx", L"longtable",
+                              L"multirow", L"multicol", L"caption", L"subcaption", L"float", L"wrapfig",
+                              L"enumitem", L"fancyhdr", L"titlesec", L"tocloft", L"setspace", L"microtype",
+                              L"biblatex", L"natbib", L"cleveref", L"listings", L"minted", L"algorithm",
+                              L"algpseudocode", L"tikz", L"pgfplots", L"siunitx", L"physics", L"bm", L"mathrsfs",
+                              L"cancel", L"ulem", L"soul", L"url", L"xparse", L"etoolbox", L"tcolorbox", L"lipsum",
+                              L"todonotes", L"pdfpages", L"subfiles", L"makeidx", L"glossaries", L"mhchem",
+                              L"chemfig", L"tikz-cd", L"forest", L"circuitikz", L"adjustbox", L"rotating",
+                              L"pdflscape", L"colortbl", L"makecell", L"threeparttable", L"diagbox", L"footmisc",
+                              L"bookmark", L"csquotes", L"babel", L"polyglossia", L"xetexko", L"luatexko"},
+                             &g_texdb.sty);
+    if (is({L"documentclass", L"LoadClass"}))
+        return WithInstalled({L"article", L"report", L"book", L"oblivoir", L"memoir", L"beamer", L"letter",
+                              L"scrartcl", L"scrreprt", L"scrbook", L"amsart", L"amsbook", L"standalone",
+                              L"extarticle", L"IEEEtran", L"llncs", L"elsarticle", L"revtex4-2", L"moderncv"},
+                             &g_texdb.cls);
+    if (is({L"bibliographystyle"}))
+        return WithInstalled({L"plain", L"unsrt", L"alpha", L"abbrv", L"ieeetr", L"acm", L"siam", L"apalike",
+                              L"plainnat", L"unsrtnat", L"abbrvnat", L"IEEEtran"},
+                             &g_texdb.bst);
+    if (is({L"input", L"include", L"subfile", L"subfileinclude", L"includeonly", L"InputIfFileExists"}))
+        return WorkspaceFiles({L"tex"}, true);
+    if (is({L"includegraphics", L"includepdf", L"includesvg"}))
+        return WorkspaceFiles({L"png", L"jpg", L"jpeg", L"pdf", L"eps", L"svg", L"gif"}, false);
+    if (is({L"bibliography"})) return WorkspaceFiles({L"bib"}, true);
+    if (is({L"addbibresource"})) return WorkspaceFiles({L"bib"}, false);
+    if (is({L"setmainhangulfont", L"setsanshangulfont", L"setmonohangulfont", L"setmainfont", L"setsansfont",
+            L"setmonofont", L"fontspec", L"newfontfamily", L"setmathfont", L"hangulfontspec", L"setmainhanjafont",
+            L"setsanshanjafont"})) {
+        if (cmd == L"newfontfamily") return {};  // first argument is a new command name
+        return WithInstalled({L"HCR Batang", L"HCR Dotum", L"Noto Serif KR", L"Noto Sans KR", L"Malgun Gothic",
+                              L"Batang", L"Dotum", L"UnBatang", L"UnDotum", L"Latin Modern Roman",
+                              L"TeX Gyre Termes", L"TeX Gyre Pagella", L"Consolas"},
+                             &g_texdb.fonts);
+    }
+    if (is({L"color", L"textcolor", L"colorbox", L"fcolorbox", L"pagecolor", L"rowcolor", L"cellcolor",
+            L"columncolor"})) {
+        std::vector<std::wstring> colors = {L"red", L"green", L"blue", L"cyan", L"magenta", L"yellow", L"black",
+                                            L"white", L"gray", L"darkgray", L"lightgray", L"brown", L"lime",
+                                            L"olive", L"orange", L"pink", L"purple", L"teal", L"violet"};
+        static const std::wregex reDef(LR"(\\definecolor\{([^}]+)\})");
+        for (auto& kv : g.buffers) {
+            if (ExtOf(kv.first) != L"tex" && ExtOf(kv.first) != L"sty") continue;
+            std::wstring t = BufferText(kv.first);
+            for (std::wsregex_iterator i(t.begin(), t.end(), reDef), e; i != e; ++i) colors.push_back((*i)[1].str());
+        }
+        return colors;
+    }
+    if (is({L"pagestyle", L"thispagestyle"})) return {L"plain", L"empty", L"headings", L"myheadings", L"fancy"};
+    if (is({L"pagenumbering"})) return {L"arabic", L"roman", L"Roman", L"alph", L"Alph", L"gobble"};
+    if (is({L"usetheme"}))
+        return {L"default", L"Madrid", L"Berlin", L"Warsaw", L"CambridgeUS", L"Copenhagen", L"Darmstadt",
+                L"Frankfurt", L"Singapore", L"Boadilla", L"AnnArbor", L"Antibes", L"Bergen", L"Ilmenau",
+                L"Luebeck", L"Malmoe", L"Montpellier", L"PaloAlto", L"Pittsburgh", L"Rochester", L"Szeged",
+                L"metropolis"};
+    if (is({L"usecolortheme"}))
+        return {L"default", L"beaver", L"crane", L"dolphin", L"dove", L"orchid", L"rose", L"seagull", L"whale",
+                L"wolverine", L"albatross", L"beetle", L"fly", L"seahorse"};
+    if (is({L"usetikzlibrary"}))
+        return {L"arrows.meta", L"positioning", L"calc", L"shapes", L"shapes.geometric", L"decorations.pathreplacing",
+                L"patterns", L"fit", L"backgrounds", L"matrix", L"trees", L"intersections", L"angles", L"quotes",
+                L"automata", L"chains", L"shadows", L"spy"};
+    return {};
+}
+
+// Commands and environments defined or used anywhere in the project's text files.
+static Editor::DocSymbols CollectDocSymbols() {
+    static const std::set<std::wstring> cmdDefs = {L"newcommand", L"renewcommand", L"providecommand",
+                                                   L"DeclareRobustCommand", L"DeclareMathOperator", L"def",
+                                                   L"NewDocumentCommand", L"RenewDocumentCommand",
+                                                   L"ProvideDocumentCommand", L"newrobustcmd"};
+    static const std::set<std::wstring> envDefs = {L"newenvironment", L"renewenvironment", L"NewDocumentEnvironment",
+                                                   L"newtheorem", L"declaretheorem", L"newtcolorbox", L"begin"};
+    std::vector<std::wstring> defined;
+    std::set<std::wstring> definedNames, used, envs;
+    auto isLetter = [](wchar_t c) { return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || c == L'@'; };
+    for (auto& kv : g.buffers) {
+        std::wstring ext = ExtOf(kv.first);
+        if (ext != L"tex" && ext != L"sty" && ext != L"cls") continue;
+        std::wstring t = BufferText(kv.first);
+        size_t i = 0, n = t.size();
+        auto skipSpaces = [&](size_t& k) {
+            while (k < n && (t[k] == L' ' || t[k] == L'*')) k++;
+        };
+        while (i < n) {
+            if (t[i] == L'%' && (i == 0 || t[i - 1] != L'\\')) {
+                size_t e = t.find(L'\n', i);
+                i = e == std::wstring::npos ? n : e + 1;
+                continue;
+            }
+            if (t[i] != L'\\' || i + 1 >= n || !isLetter(t[i + 1])) {
+                i++;
+                continue;
+            }
+            size_t s = i + 1, k = s;
+            while (k < n && isLetter(t[k])) k++;
+            std::wstring name = t.substr(s, k - s);
+            i = k;
+            if (cmdDefs.count(name)) {
+                skipSpaces(k);
+                bool braced = k < n && t[k] == L'{';
+                if (braced) k++;
+                if (k < n && t[k] == L'\\') {
+                    size_t ns = ++k;
+                    while (k < n && isLetter(t[k])) k++;
+                    std::wstring def = t.substr(ns, k - ns);
+                    if (braced && k < n && t[k] == L'}') k++;
+                    int args = 0;
+                    skipSpaces(k);
+                    if (k < n && t[k] == L'[' && k + 1 < n && iswdigit(t[k + 1])) args = t[k + 1] - L'0';
+                    else if (name.find(L"DocumentCommand") != std::wstring::npos && k < n && t[k] == L'{') {
+                        size_t close = t.find(L'}', k);
+                        for (size_t q = k; q < close && q < n; q++) args += t[q] == L'm';
+                    }
+                    if (!def.empty() && definedNames.insert(def).second)
+                        defined.push_back(args > 0 ? def + L"{#}" + [&] {
+                            std::wstring rest;
+                            for (int a = 1; a < args; a++) rest += L"{}";
+                            return rest;
+                        }()
+                                                   : def);
+                }
+                i = k;
+            } else if (envDefs.count(name)) {
+                skipSpaces(k);
+                if (k < n && t[k] == L'{') {
+                    // only a well-formed name closed right away (skip half-typed \begin{xy)
+                    size_t e = k + 1;
+                    while (e < n && (iswalnum(t[e]) || t[e] == L'*' || t[e] == L'@' || t[e] == L'-')) e++;
+                    if (e < n && t[e] == L'}' && e > k + 1) envs.insert(t.substr(k + 1, e - k - 1));
+                }
+            } else if (name.size() > 1) {
+                used.insert(name);
+            }
+        }
+    }
+    Editor::DocSymbols out;
+    out.definedCommands = defined;
+    for (auto& u : used)
+        if (!definedNames.count(u)) out.commands.push_back(u);
+    out.environments.assign(envs.begin(), envs.end());
+    return out;
 }
 
 // ------------------------------------------------------------------ compile
@@ -1490,6 +1853,7 @@ static void ApplyFonts() {
     if (g.treeImages) ImageList_Destroy(g.treeImages);
     g.treeImages = BuildIconList(S(16));
     TreeView_SetImageList(g.files, g.treeImages, TVSIL_NORMAL);
+    g.tabs.SetImageList(g.treeImages, IconFor);
     TreeView_SetItemHeight(g.files, S(26));
     TreeView_SetIndent(g.files, S(12));
     SendMessageW(g.outline, LB_SETITEMHEIGHT, 0, S(26));
@@ -1740,9 +2104,8 @@ static void CreateControls() {
     SendMessageW(g.cbEngine, CB_ADDSTRING, 0, (LPARAM)L"XeLaTeX");
     SendMessageW(g.cbEngine, CB_ADDSTRING, 0, (LPARAM)L"LuaLaTeX");
     SendMessageW(g.cbEngine, CB_ADDSTRING, 0, (LPARAM)L"pdfLaTeX");
-    g.lblMain = MakeLabel(L"컴파일 대상", IDC_LBL_MAIN, SS_CENTERIMAGE);
-    g.cbMain = CreateWindowExW(0, WC_COMBOBOXW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-                               0, 0, 10, 10, g.hwnd, (HMENU)IDC_MAIN, g.inst, nullptr);
+    // current compile target, drawn in WM_DRAWITEM; click for a list of compilable documents
+    g.lblMain = MakeLabel(L"", IDC_LBL_MAIN, SS_OWNERDRAW | SS_NOTIFY);
     g.chkAuto = CreateWindowExW(0, L"BUTTON", L"자동 컴파일", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 0, 0,
                                 10, 10, g.hwnd, (HMENU)IDC_AUTO, g.inst, nullptr);
     g.btnBold = MakeButton(L"B", IDC_BOLD);
@@ -1757,6 +2120,7 @@ static void CreateControls() {
                                   TVS_SHOWSELALWAYS | TVS_FULLROWSELECT | TVS_TRACKSELECT | TVS_NOHSCROLL,
                               0, 0, 10, 10, g.hwnd, (HMENU)IDC_FILES, g.inst, nullptr);
     SetWindowTheme(g.files, L"Explorer", nullptr);  // modern chevrons and soft blue selection
+    SendMessageW(g.files, WM_CHANGEUISTATE, MAKEWPARAM(UIS_SET, UISF_HIDEFOCUS), 0);  // no dotted focus box
     TreeView_SetExtendedStyle(g.files, TVS_EX_DOUBLEBUFFER | TVS_EX_FADEINOUTEXPANDOS,
                               TVS_EX_DOUBLEBUFFER | TVS_EX_FADEINOUTEXPANDOS);
     TreeView_SetBkColor(g.files, theme::Sidebar);
@@ -1834,12 +2198,11 @@ static void Layout() {
         x += S(6) + 1;
     };
     place(g.btnCompile, S(100));
+    place(g.lblMain, S(220));
     place(g.chkAuto, S(104));
     sep();
     place(g.lblEngine, S(30));
     place(g.cbEngine, S(104), S(200));
-    place(g.lblMain, S(74));
-    place(g.cbMain, S(180), S(300));
     sep();
     place(g.btnBold, S(32));
     place(g.btnItalic, S(32));
@@ -1921,14 +2284,22 @@ static void OnCommand(int id, int code, HWND ctl) {
         g.engine = id - ID_BUILD_XE;
         UpdateMenuChecks();
         break;
-    case IDC_MAIN:
-        if (code == CBN_SELCHANGE) {
-            int i = (int)SendMessageW(g.cbMain, CB_GETCURSEL, 0, 0);
-            wchar_t buf[1024] = L"";
-            if (i >= 0) SendMessageW(g.cbMain, CB_GETLBTEXT, i, (LPARAM)buf);
-            // Manual choice: open that document so the active tab and the target agree.
-            if (buf[0] && g.mainRel != buf) OpenFile(buf, 0, true);
-            else g.editor.Focus();
+    case IDC_LBL_MAIN:
+        if (code == STN_CLICKED) {
+            // Clicking the target label lists the compilable documents; picking one opens it.
+            HMENU m = CreatePopupMenu();
+            std::vector<std::wstring> roots;
+            for (auto& f : g.fileList)
+                if (f.root) {
+                    roots.push_back(f.rel);
+                    AppendMenuW(m, MF_STRING | (f.rel == g.mainRel ? MF_CHECKED : 0), roots.size(), f.rel.c_str());
+                }
+            if (roots.empty()) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"(\\documentclass가 있는 문서가 없습니다)");
+            RECT r;
+            GetWindowRect(g.lblMain, &r);
+            int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, r.left, r.bottom, 0, g.hwnd, nullptr);
+            DestroyMenu(m);
+            if (cmd > 0 && cmd <= (int)roots.size()) OpenFile(roots[cmd - 1], 0, true);
         }
         break;
     case IDC_AUTO:
@@ -2108,8 +2479,15 @@ static LRESULT OnTreeNotify(NMHDR* hdr) {
         int i = (int)nm->itemNew.lParam;
         if (i < 0) {
             const std::wstring& path = g.folderPaths[-1 - i];
-            if (nm->action & TVE_COLLAPSE) g.collapsedFolders.insert(path);
+            bool collapsed = (nm->action & TVE_COLLAPSE) != 0;
+            if (collapsed) g.collapsedFolders.insert(path);
             else g.collapsedFolders.erase(path);
+            // update the icon now, even while the folder is the selected item
+            TVITEMW it = {};
+            it.mask = TVIF_IMAGE | TVIF_SELECTEDIMAGE;
+            it.hItem = nm->itemNew.hItem;
+            it.iImage = it.iSelectedImage = collapsed ? ICON_FOLDER : ICON_FOLDER_OPEN;
+            TreeView_SetItem(g.files, &it);
         }
         return 0;
     }
@@ -2212,8 +2590,8 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             std::wstring t = Format(L"줄 %d, 열 %d", line, col);
             SetStatusPart(1, t);
         };
-        g.editor.getLabels = CollectLabels;
-        g.editor.getCiteKeys = CollectCiteKeys;
+        g.editor.getArgumentItems = ArgumentItems;
+        g.editor.getDocumentSymbols = CollectDocSymbols;
         g.pdf.onDoubleClick = SyncFromPdf;
         g.pdf.onPageChanged = [](int cur, int total) {
             std::wstring t = total ? Format(L"%d / %d쪽", cur, total) : L"";
@@ -2355,6 +2733,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         DRAWITEMSTRUCT* d = (DRAWITEMSTRUCT*)lp;
         if (d->CtlType == ODT_BUTTON) DrawButton(d);
         else if (d->CtlID == IDC_OUTLINE) DrawOutlineItem(d);
+        else if (d->CtlID == IDC_LBL_MAIN) DrawTargetLabel(d);
         return TRUE;
     }
     case WM_DROPFILES: {
@@ -2428,6 +2807,17 @@ static void LocateTools() {
     if (g.gs.empty()) g.gs = FindOnPath(L"gswin32c.exe");
     if (g.gs.empty()) g.gs = FindOnPath(L"mgs.exe");  // MiKTeX
     g.pdf.SetGhostscript(g.gs);
+
+    // Load the installed package/class/font lists for completion in the background.
+    TexDbJob* job = new TexDbJob();
+    if (!g.latexmk.empty()) {
+        std::wstring lsR = JoinPath(DirName(DirName(DirName(g.latexmk))), L"texmf-dist\\ls-R");
+        if (FileExists(lsR)) job->lsR = lsR;
+    }
+    job->fcList = FindOnPath(L"fc-list.exe");
+    HANDLE th = CreateThread(nullptr, 0, LoadTexDbThread, job, 0, nullptr);
+    if (th) CloseHandle(th);
+    else delete job;
 }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
@@ -2462,7 +2852,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     wc.lpfnWndProc = MainProc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    wc.hIcon = LoadIcon(inst, MAKEINTRESOURCE(1));
+    // Pick the exact sizes from app.ico for the taskbar (large) and the title bar (small).
+    wc.hIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXICON),
+                                 GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR);
+    wc.hIconSm = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                                   GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
     if (!wc.hIcon) wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
     wc.hbrBackground = CreateSolidBrush(theme::Chrome);
     wc.lpszClassName = kMainClass;
