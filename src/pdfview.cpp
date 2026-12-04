@@ -16,9 +16,11 @@ static const UINT_PTR TIMER_RERENDER = 1;
 static const UINT_PTR TIMER_MARK = 2;
 static const size_t kCacheMax = 14;
 
+// Rendered pages are kept as GDI bitmaps: BitBlt/StretchBlt draw them far faster than GDI+ DrawImage.
 struct PdfView::CacheEntry {
     int index;
-    Gdiplus::Bitmap* bmp;
+    HBITMAP bmp;
+    int w, h;
     unsigned tick;
 };
 
@@ -342,7 +344,7 @@ void PdfView::ShowSyncMark(int page, double h, double v, double w, double hgt) {
 
 void PdfView::DropCache() {
     for (auto* e : m_cache) {
-        delete e->bmp;
+        DeleteObject(e->bmp);
         delete e;
     }
     m_cache.clear();
@@ -352,28 +354,29 @@ void* PdfView::GetBitmap(int index) {
     for (auto* e : m_cache) {
         if (e->index == index) {
             e->tick = ++m_cacheTick;
-            return e->bmp;
+            return e;
         }
     }
     if (index < 0 || index >= (int)m_pages.size()) return nullptr;
-    Gdiplus::Bitmap* copy = nullptr;
+    HBITMAP hbm = nullptr;
+    int w = 0, h = 0;
     {
         Gdiplus::Bitmap src(m_pages[index].png.c_str());
         if (src.GetLastStatus() != Gdiplus::Ok) return nullptr;
-        int w = (int)src.GetWidth(), h = (int)src.GetHeight();
-        copy = new Gdiplus::Bitmap(w, h, PixelFormat32bppPARGB);
-        Gdiplus::Graphics g(copy);
-        g.DrawImage(&src, 0, 0, w, h);
+        w = (int)src.GetWidth();
+        h = (int)src.GetHeight();
+        if (src.GetHBITMAP(Gdiplus::Color(255, 255, 255, 255), &hbm) != Gdiplus::Ok) return nullptr;
     }  // src released here, so the PNG file is not locked
     if (m_cache.size() >= kCacheMax) {
         auto oldest = std::min_element(m_cache.begin(), m_cache.end(),
                                        [](CacheEntry* a, CacheEntry* b) { return a->tick < b->tick; });
-        delete (*oldest)->bmp;
+        DeleteObject((*oldest)->bmp);
         delete *oldest;
         m_cache.erase(oldest);
     }
-    m_cache.push_back(new CacheEntry{index, copy, ++m_cacheTick});
-    return copy;
+    CacheEntry* e = new CacheEntry{index, hbm, w, h, ++m_cacheTick};
+    m_cache.push_back(e);
+    return e;
 }
 
 // ------------------------------------------------------------------ painting
@@ -392,29 +395,43 @@ void PdfView::Paint(HDC hdc) {
 
     int offX = m_docW < rc.right ? (rc.right - m_docW) / 2 : 0;
     {
-        Gdiplus::Graphics g(mem);
-        Gdiplus::SolidBrush shadow(Gdiplus::Color(40, 0, 0, 0));
-        Gdiplus::SolidBrush white(Gdiplus::Color(255, 255, 255, 255));
+        // pages: soft shadow, then the rendered bitmap (or white while it is not loaded yet)
+        HBRUSH shadow = CreateSolidBrush(RGB(0xC4, 0xD4, 0xE2));
+        HDC pageDC = CreateCompatibleDC(mem);
+        HGDIOBJ pageOld = nullptr;
         for (size_t i = 0; i < m_rects.size(); i++) {
             RECT r = m_rects[i];
             OffsetRect(&r, offX - m_scrollX, -m_scrollY);
             if (r.bottom < 0 || r.top > rc.bottom) continue;
             int sw = MulDiv(2, dpi, 96);
-            g.FillRectangle(&shadow, (INT)r.left + sw, (INT)r.top + sw, (INT)(r.right - r.left), (INT)(r.bottom - r.top));
-            g.FillRectangle(&white, (INT)r.left, (INT)r.top, (INT)(r.right - r.left), (INT)(r.bottom - r.top));
-            Gdiplus::Bitmap* b = (Gdiplus::Bitmap*)GetBitmap((int)i);
-            if (!b) continue;
+            RECT sr = {r.left + sw, r.top + sw, r.right + sw, r.bottom + sw};
+            FillRect(mem, &sr, shadow);
             int w = r.right - r.left, h = r.bottom - r.top;
-            bool exact = std::abs((int)b->GetWidth() - w) <= 1 && std::abs((int)b->GetHeight() - h) <= 1;
-            g.SetInterpolationMode(exact ? Gdiplus::InterpolationModeNearestNeighbor
-                                         : Gdiplus::InterpolationModeHighQualityBicubic);
-            g.SetPixelOffsetMode(exact ? Gdiplus::PixelOffsetModeNone : Gdiplus::PixelOffsetModeHalf);
-            g.DrawImage(b, Gdiplus::Rect(r.left, r.top, w, h), 0, 0, (INT)b->GetWidth(), (INT)b->GetHeight(),
-                        Gdiplus::UnitPixel);
+            CacheEntry* e = (CacheEntry*)GetBitmap((int)i);
+            if (!e) {
+                FillRect(mem, &r, (HBRUSH)GetStockObject(WHITE_BRUSH));
+                continue;
+            }
+            HGDIOBJ prev = SelectObject(pageDC, e->bmp);
+            if (!pageOld) pageOld = prev;
+            if (std::abs(e->w - w) <= 1 && std::abs(e->h - h) <= 1) {
+                BitBlt(mem, r.left, r.top, w, h, pageDC, 0, 0, SRCCOPY);
+            } else {
+                // While the pane is being resized, the cheapest scaling keeps every frame fast; once it
+                // settles (TIMER_RERENDER) the page is redrawn with smooth halftone scaling.
+                SetStretchBltMode(mem, m_live ? COLORONCOLOR : HALFTONE);
+                SetBrushOrgEx(mem, 0, 0, nullptr);
+                StretchBlt(mem, r.left, r.top, w, h, pageDC, 0, 0, e->w, e->h, SRCCOPY);
+            }
         }
-
+        if (pageOld) SelectObject(pageDC, pageOld);
+        DeleteDC(pageDC);
+        DeleteObject(shadow);
+    }
+    if (m_mark.page >= 0 && m_mark.page < (int)m_rects.size()) {  // GDI+ only while a mark is showing
+        Gdiplus::Graphics g(mem);
         // SyncTeX highlight
-        if (m_mark.page >= 0 && m_mark.page < (int)m_rects.size()) {
+        {
             DWORD el = GetTickCount() - m_mark.start;
             if (el < 2400) {
                 double a = el < 1400 ? 1.0 : 1.0 - (el - 1400) / 1000.0;
@@ -487,6 +504,10 @@ LRESULT PdfView::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_SIZE: {
+        if (!m_pages.empty()) {
+            m_live = true;  // fast scaling until the size stops changing
+            SetTimer(m_hwnd, TIMER_RERENDER, 300, nullptr);
+        }
         if (m_fit && !m_pages.empty()) {
             RECT rc;
             GetClientRect(m_hwnd, &rc);
@@ -494,7 +515,6 @@ LRESULT PdfView::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             m_scale = FitScale();
             Layout();
             ScrollTo(0, (int)(ratioY * m_docH));
-            SetTimer(m_hwnd, TIMER_RERENDER, 350, nullptr);
         } else {
             Layout();
             ScrollTo(m_scrollX, m_scrollY);
@@ -504,6 +524,10 @@ LRESULT PdfView::Handle(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == TIMER_RERENDER) {
             KillTimer(m_hwnd, TIMER_RERENDER);
+            if (m_live) {
+                m_live = false;
+                InvalidateRect(m_hwnd, nullptr, FALSE);  // settle: redraw with high-quality scaling
+            }
             int wanted = (int)std::lround(72.0 * m_scale);
             if (!m_pages.empty() && std::abs(wanted - m_renderedDpi) > m_renderedDpi * 0.08) StartRender();
             if (onPageChanged) { m_lastPage = -1; NotifyPage(); }

@@ -1,5 +1,6 @@
 #pragma once
 #include "util.h"
+#include "detailpopup.h"
 #include <functional>
 #include <map>
 
@@ -20,6 +21,9 @@ public:
     // Candidates for the argument of \command{...} (labels, cite keys, packages, files, fonts, ...).
     std::function<std::vector<std::wstring>(const std::wstring& command)> getArgumentItems;
     std::function<DocSymbols()> getDocumentSymbols;
+    // Project-specific details for the "자세히" popup: kind 0 = \command (value = name), 1 = environment,
+    // 2 = argument value of \cmd{...} (labels, cite keys, fonts, colours, files). Return false if unknown.
+    std::function<bool(int kind, const std::wstring& cmd, const std::wstring& value, Detail& out)> getProjectDetail;
 
     struct LineIssue {
         int type = 0;  // 0 error, 1 warning
@@ -43,6 +47,9 @@ public:
     void SetViewState(const ViewState& v);
 
     void SetText(const std::wstring& textLF);   // replaces the current document's text, resets undo
+    // Replaces the current document's text with the file's new contents as one undoable step
+    // (Ctrl+Z brings the old text back), keeps the caret line/column and scroll, and marks it saved.
+    void ReloadText(const std::wstring& textLF);
     std::wstring GetText();                     // '\n' line endings
     void SetReadOnly(bool ro);
     void Focus() { SetFocus(m_sci); }
@@ -98,6 +105,17 @@ private:
     void UpdateCompletion(bool explicitRequest);
     void AcceptCompletion(int index);
     void ContextMenu(int x, int y);
+    // Old Hangul is stored as conjoining jamo (초성+중성+종성 code points) that render as one syllable;
+    // keep the caret on syllable boundaries instead of between the jamo.
+    static LRESULT CALLBACK SciSubclass(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
+    std::vector<intptr_t> ClusterBounds(intptr_t line);
+    intptr_t ClusterStep(intptr_t pos, int dir);  // next / previous syllable boundary in the line, -1 at line edge
+    bool HandleClusterKey(WPARAM vk);
+    void SnapCaret(int x);                         // caret inside a syllable -> nearest edge (x: client x or INT_MIN)
+    bool DetailFor(int kind, const std::wstring& cmd, const std::wstring& value, Detail& out);
+    void UpdateListDetail();
+    void ShowHoverDetail(intptr_t pos);
+    void HideDetail();
 
     HWND m_hwnd = nullptr;
     HWND m_sci = nullptr;
@@ -109,4 +127,9 @@ private:
     std::map<int, LineIssue> m_issues;
     std::vector<Completion> m_items;
     intptr_t m_compFrom = 0;
+    std::wstring m_compCmd;      // command whose {argument} the list completes (kind 2), empty for words
+    DetailPopup m_detail;
+    bool m_showDetails = true;   // Ctrl+Space while the list is open toggles the details panel
+    DWORD m_lastTyped = 0;       // no hover popup right after typing
+    int m_detailMode = 0;        // 0 hidden, 1 beside the completion list, 2 mouse hover
 };

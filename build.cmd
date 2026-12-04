@@ -38,7 +38,7 @@ if not exist build\default-manifest.o (
 windres -i src\app.rc -O coff -o build\app.res.o || exit /b 1
 g++ -Bbuild\ -std=c++20 -O2 -Wall -Wno-unknown-pragmas -municode -mwindows -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 %INC% ^
   -static -static-libgcc -static-libstdc++ ^
-  src\main.cpp src\editor.cpp src\tabbar.cpp src\pdfview.cpp src\process.cpp src\logparse.cpp src\util.cpp build\app.res.o ^
+  src\main.cpp src\editor.cpp src\detailpopup.cpp src\latexdocs.cpp src\tabbar.cpp src\pdfview.cpp src\process.cpp src\logparse.cpp src\util.cpp build\app.res.o ^
   build\libscintilla.a ^
   -o TeXJopan.exe ^
   -lcomctl32 -lgdiplus -lole32 -loleaut32 -luuid -lshlwapi -lcomdlg32 -lshell32 -luxtheme -ldwmapi -limm32 -lgdi32 -ladvapi32 -lmsimg32 || exit /b 1

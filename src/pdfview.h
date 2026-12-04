@@ -71,6 +71,7 @@ private:
     bool m_rendering = false;
     bool m_rerenderQueued = false;
     bool m_busy = false;
+    bool m_live = false;          // being resized: draw with fast scaling until it settles
     int m_lastPage = -1;
 
     std::vector<CacheEntry*> m_cache;

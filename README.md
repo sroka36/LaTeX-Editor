@@ -34,6 +34,8 @@ build.cmd
   우클릭 메뉴(탭으로 열기·컴파일 대상으로 설정·\includegraphics로 넣기·경로 복사·탐색기에서 보기), + 버튼으로 새 파일
 - 새 .tex 파일을 만들 때 '새 문서'(\documentclass 템플릿, 바로 컴파일 대상)와 '장 파일'(% !TEX root) 중에서 고름
 - Scintilla 기반 편집기: LaTeX 구문 강조, 줄 번호, 한글 인라인 입력(조합 중인 글자를 본문에 바로 표시)
+- 옛한글(첫가끝 자모) 음절 단위 커서: 화살표·Shift 선택·Delete·마우스 클릭이 자모 사이가 아니라 음절 경계로 움직임
+  (방점 포함). Backspace는 자모 하나씩 지움
 - VS Code식 문서 탭: 파일 목록에서 한 번 클릭하면 미리보기 탭(기울임체, 다음 파일로 대체됨),
   두 번 클릭하거나 내용을 고치면 고정 탭. 수정 중이면 ● 표시(마우스를 올리면 ×), 끌어서 순서 변경,
   가운데 클릭으로 닫기, 우클릭 메뉴(다른 탭 닫기·컴파일 대상으로 설정·경로 복사·탐색기에서 보기).
@@ -48,6 +50,12 @@ build.cmd
     (TeX Live에 설치된 전체 목록), `\input{}`·`\includegraphics{}`·`\bibliography{}` 작업 폴더 파일,
     `\setmainhangulfont{}` 등 설치된 글꼴, `\textcolor{}` 색 이름, `\usetheme{}`, `\usetikzlibrary{}` 등
   - Ctrl+Space: 일반 단어도 문서에 나온 단어로 완성
+- 자세히 보기: 자동 완성 목록 옆에 고른 항목의 사용법·설명·예시·필요한 패키지를 보여 줍니다
+  (목록이 열린 상태에서 Ctrl+Space로 숨기기/보이기). 원고의 명령이나 인자 위에 마우스를 잠시 올려도 같은 설명이 뜹니다.
+  - 수학 기호는 실제 모양(≤, α …)을 크게, 프로젝트에서 정의한 명령·환경은 정의한 줄과 파일 위치를 보여 줍니다
+  - `\ref{}` 레이블은 위치와 앞뒤 줄, `\cite{}` 키는 .bib의 제목·저자·연도·출처
+  - 패키지·문서 클래스·참고문헌 스타일 설명, 글꼴은 그 글꼴로 쓴 견본, 색은 색 견본(`\definecolor`·`red!30` 포함),
+    `\input{}`·`\includegraphics{}`는 파일이 있는지와 .tex 첫머리
 - 찾기/바꾸기: 대소문자 구분, 단어 단위, 정규식(`\1` 같은 역참조로 바꾸기 가능)
 - 자동 들여쓰기, Tab/Shift+Tab 들여쓰기, Ctrl+/ 주석 토글
 - latexmk 컴파일 (XeLaTeX / LuaLaTeX / pdfLaTeX), 백그라운드 실행, 입력 멈추면 자동 컴파일
@@ -71,7 +79,7 @@ build.cmd
 | Ctrl+J | 커서 위치를 PDF에서 보기 |
 | Ctrl+B / Ctrl+I / Ctrl+M | `\textbf{}` / `\emph{}` / `$ $` |
 | Ctrl+/ | 주석 토글 |
-| Ctrl+Space | 자동 완성 |
+| Ctrl+Space | 자동 완성 (목록이 열려 있으면 설명 숨기기/보이기) |
 | Ctrl+F, F3, Ctrl+H | 찾기, 다음 찾기, 바꾸기 |
 | Alt+0 / Alt+Shift+0 | 모두 접기 / 모두 펼치기 |
 | Ctrl+D | 현재 줄 복제 |
@@ -83,6 +91,8 @@ build.cmd
 ```
 src/main.cpp      메인 창, 메뉴, 레이아웃, 컴파일·SyncTeX 연동, 설정
 src/editor.cpp    편집기 (Scintilla + Lexilla LaTeX 구문 분석기, 접기, 오류 표시, 자동 완성)
+src/latexdocs.cpp 명령·환경·패키지 한국어 설명 데이터 (자세히 보기)
+src/detailpopup.cpp 자세히 보기 창
 src/tabbar.cpp    VS Code식 문서 탭 바
 src/app.rc        매니페스트, 찾기/바꾸기 대화상자, 버전 정보
 third_party/      Scintilla 5.6.9, Lexilla 5.5.5 소스

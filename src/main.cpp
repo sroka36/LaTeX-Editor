@@ -5,6 +5,7 @@
 #include "process.h"
 #include "logparse.h"
 #include "editor.h"
+#include "latexdocs.h"
 #include "pdfview.h"
 #include "tabbar.h"
 #include "theme.h"
@@ -33,7 +34,8 @@ using std::min;
 static const wchar_t* kAppName = L"TeX 조판기";
 static const wchar_t* kMainClass = L"TeXJopanMain";
 static const UINT WM_APP_COMPILED = WM_APP + 1;
-static const UINT_PTR TIMER_AUTO = 1, TIMER_OUTLINE = 2;
+static const UINT WM_APP_DISK = WM_APP + 3;  // something in the workspace folder changed on disk
+static const UINT_PTR TIMER_AUTO = 1, TIMER_OUTLINE = 2, TIMER_FONTS = 3, TIMER_DISK = 4;
 static const wchar_t CUR = 0x2038;
 
 enum {
@@ -81,11 +83,20 @@ struct FileEntry {
     bool root = false;
 };
 
+// Last-write time and size of a file, to notice when another program changed it.
+struct DiskStamp {
+    ULONGLONG time = 0, size = 0;
+    bool exists = false;
+    bool operator==(const DiskStamp& o) const { return time == o.time && size == o.size && exists == o.exists; }
+};
+
 struct Buffer {
     std::wstring text;  // '\n' line endings; stale while the buffer is open in the editor
     bool bom = false, crlf = false, dirty = false;
     void* doc = nullptr;           // Scintilla document while the file has a tab (keeps undo history)
     bool needSavePoint = false;    // saved while not shown: move the document's save point when shown
+    bool reloadPending = false;    // `text` was reloaded from disk while `doc` was not shown
+    DiskStamp disk;                // the file as last loaded or saved
     Editor::ViewState view;        // caret / scroll position to restore when switching back
 };
 
@@ -143,7 +154,9 @@ struct App {
     bool dragging = false;
     RECT splitter = {};
 
-    std::wstring latexmk, synctex, gs;
+    std::wstring latexmk, synctex, gs, fcList;
+    std::vector<std::wstring> fonts;          // font families for completion (fc-list)
+    bool fontsLoading = false, fontsRescan = false;
 
     HWND findDlg = nullptr;
 } g;
@@ -185,6 +198,16 @@ static bool IsAssetExt(const std::wstring& e) {
 }
 
 static std::wstring AbsOf(const std::wstring& rel) { return JoinPath(g.workspace, ToNative(rel)); }
+
+static DiskStamp StampOf(const std::wstring& rel) {
+    DiskStamp s;
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (!GetFileAttributesExW(AbsOf(rel).c_str(), GetFileExInfoStandard, &a)) return s;
+    s.exists = true;
+    s.time = ((ULONGLONG)a.ftLastWriteTime.dwHighDateTime << 32) | a.ftLastWriteTime.dwLowDateTime;
+    s.size = ((ULONGLONG)a.nFileSizeHigh << 32) | a.nFileSizeLow;
+    return s;
+}
 
 static std::wstring MainDirRel() { return g.mainRel.empty() ? std::wstring() : DirName(g.mainRel); }
 
@@ -540,6 +563,7 @@ static void LoadFiles() {
         if (it == g.buffers.end()) {
             TextFile tf;
             Buffer b;
+            b.disk = StampOf(f.rel);
             if (LoadTextFile(AbsOf(f.rel), tf)) {
                 b.text = tf.text;
                 b.bom = tf.bom;
@@ -732,6 +756,11 @@ static void OpenFile(std::wstring rel, int line = 0, bool pin = false) {
         g.current = rel;
         it->second.doc = g.editor.ShowDocument(it->second.doc, it->second.text);
         g.editor.SetViewState(it->second.view);
+        if (it->second.reloadPending) {  // changed on disk while in a background tab
+            g.editor.ReloadText(it->second.text);
+            it->second.reloadPending = false;
+            it->second.needSavePoint = false;
+        }
         if (it->second.needSavePoint) {
             g.editor.MarkSaved();
             it->second.needSavePoint = false;
@@ -758,6 +787,7 @@ static bool SaveBuffer(const std::wstring& rel) {
     }
     b.dirty = false;
     b.text = text;
+    b.disk = StampOf(rel);
     g.tabs.SetDirty(rel, false);
     if (rel == g.current) g.editor.MarkSaved();
     else if (b.doc) b.needSavePoint = true;
@@ -798,8 +828,10 @@ static bool CloseTab(std::wstring rel) {  // by value: callers pass g.current or
     ReleaseDoc(rel);
     if (discard && it != g.buffers.end()) {
         TextFile tf;
+        it->second.disk = StampOf(rel);
         if (LoadTextFile(AbsOf(rel), tf)) it->second.text = tf.text;
         it->second.dirty = false;
+        it->second.reloadPending = false;
         RefreshFileListBox();
         UpdateTitle();
     }
@@ -846,6 +878,132 @@ static bool ConfirmDiscard() {
     return true;
 }
 
+// ---- files changed by other programs (Explorer, another editor, a drop that overwrote a file) ----
+
+// Rescans the workspace and reloads every file whose last-write time or size changed on disk.
+// A file with unsaved edits here is reloaded only if the user agrees; either way the reload is one
+// undoable step in the editor.
+static void CheckDiskChanges() {
+    static bool busy = false;  // the question box below runs a message loop
+    if (busy || g.workspace.empty()) return;
+    busy = true;
+    std::vector<FileEntry> list;
+    ScanDir(g.workspace, list);
+    bool sameList = list.size() == g.fileList.size();
+    for (size_t i = 0; sameList && i < list.size(); i++) sameList = list[i].rel == g.fileList[i].rel;
+    if (!sameList) LoadFiles();  // new or removed files: rebuild the tree
+
+    int reloaded = 0;
+    bool current = false;
+    for (auto& kv : g.buffers) {
+        const std::wstring& rel = kv.first;
+        Buffer& b = kv.second;
+        DiskStamp s = StampOf(rel);
+        if (!s.exists || s == b.disk) continue;  // deleted files keep their text until closed
+        TextFile tf;
+        if (!LoadTextFile(AbsOf(rel), tf)) continue;  // still being written: try on the next change
+        b.disk = s;
+        std::wstring shown = rel == g.current ? g.editor.GetText() : b.text;
+        if (tf.text == shown) continue;
+        if (b.dirty) {
+            if (rel != g.current && g.tabs.Find(rel) >= 0) OpenFile(rel);  // show the file being asked about
+            std::wstring q = L"'" + rel + L"' 파일이 다른 프로그램에서 바뀌었습니다.\n\n"
+                             L"바뀐 내용을 다시 불러올까요? 이 창에서 고치고 저장하지 않은 내용은 사라집니다 "
+                             L"(불러온 뒤 Ctrl+Z로 되돌릴 수 있습니다).\n\n"
+                             L"[아니요]를 누르면 지금 내용을 그대로 두고, 저장하면 디스크의 파일을 덮어씁니다.";
+            if (MessageBoxW(g.hwnd, q.c_str(), kAppName, MB_YESNO | MB_ICONWARNING) != IDYES) continue;
+        }
+        b.text = tf.text;
+        b.bom = tf.bom;
+        b.crlf = tf.crlf;
+        if (rel == g.current) {
+            g.editor.ReloadText(tf.text);
+            current = true;
+        } else if (b.doc) {
+            b.reloadPending = true;
+            b.needSavePoint = false;
+        }
+        b.dirty = false;
+        g.tabs.SetDirty(rel, false);
+        reloaded++;
+    }
+    if (reloaded) {
+        for (auto& f : g.fileList)
+            if (ExtOf(f.rel) == L"tex") f.root = HasDocumentClass(BufferText(f.rel));
+        if (current) {
+            RefreshOutline();
+            SetCompileTarget(ResolveTarget(g.current));
+        }
+        RefreshFileListBox();
+        RefreshMainCombo();
+        UpdateTitle();
+        SetStatus(Format(L"다른 프로그램에서 바뀐 파일 %d개를 다시 불러왔습니다.", reloaded));
+        if (g.autoCompile) SetTimer(g.hwnd, TIMER_AUTO, 1500, nullptr);
+    }
+    busy = false;
+}
+
+// Watches the workspace folder on a background thread and posts WM_APP_DISK when something in it
+// changes (outside hidden folders such as .build, where compiles write).
+struct FolderWatch {
+    HANDLE dir = INVALID_HANDLE_VALUE;
+    HWND hwnd = nullptr;
+    std::atomic<bool> stop{false};
+};
+static FolderWatch* g_watch = nullptr;
+
+static DWORD WINAPI WatchThread(LPVOID p) {
+    FolderWatch* w = (FolderWatch*)p;
+    alignas(DWORD) static thread_local BYTE buf[32768];
+    while (!w->stop) {
+        DWORD got = 0;
+        if (!ReadDirectoryChangesW(w->dir, buf, sizeof(buf), TRUE,
+                                   FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
+                                       FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE,
+                                   &got, nullptr, nullptr))
+            break;
+        if (w->stop) break;
+        bool relevant = got == 0;  // too many changes to list: rescan anyway
+        for (DWORD off = 0; got && !relevant;) {
+            auto* fni = (FILE_NOTIFY_INFORMATION*)(buf + off);
+            std::wstring name(fni->FileName, fni->FileNameLength / sizeof(wchar_t));
+            bool hidden = !name.empty() && name[0] == L'.';
+            for (size_t i = name.find(L'\\'); i != std::wstring::npos && !hidden; i = name.find(L'\\', i + 1))
+                hidden = i + 1 < name.size() && name[i + 1] == L'.';
+            relevant = !hidden;
+            if (!fni->NextEntryOffset) break;
+            off += fni->NextEntryOffset;
+        }
+        if (relevant) PostMessageW(w->hwnd, WM_APP_DISK, 0, 0);
+    }
+    CloseHandle(w->dir);
+    delete w;
+    return 0;
+}
+
+static void WatchWorkspace() {
+    if (g_watch) {  // the old thread frees itself
+        g_watch->stop = true;
+        CancelIoEx(g_watch->dir, nullptr);
+        g_watch = nullptr;
+    }
+    HANDLE dir = CreateFileW(g.workspace.c_str(), FILE_LIST_DIRECTORY,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                             FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (dir == INVALID_HANDLE_VALUE) return;
+    FolderWatch* w = new FolderWatch;
+    w->dir = dir;
+    w->hwnd = g.hwnd;
+    HANDLE t = CreateThread(nullptr, 0, WatchThread, w, 0, nullptr);
+    if (!t) {
+        CloseHandle(dir);
+        delete w;
+        return;
+    }
+    CloseHandle(t);
+    g_watch = w;
+}
+
 static std::vector<std::wstring> SplitBar(const std::wstring& s) {
     std::vector<std::wstring> out;
     size_t start = 0;
@@ -885,6 +1043,7 @@ static void OpenWorkspace(const std::wstring& dir, const std::wstring& preferMai
     g.pdf.Clear();
     RefreshIssueList();
     LoadFiles();
+    WatchWorkspace();
     IniSet(L"workspace", g.workspace);
 
     // Restore the tabs that were open last time (same workspace only).
@@ -945,16 +1104,88 @@ static std::vector<std::wstring> CollectCiteKeys() {
 
 // ---- completion sources ----
 
-// Installed TeX packages/classes/styles (from TeX Live's ls-R) and fonts (from fc-list),
-// loaded once in the background at startup.
+// Installed TeX packages/classes/styles (from TeX Live's ls-R), loaded once in the background at startup.
 static struct {
-    std::vector<std::wstring> sty, cls, bst, fonts;
+    std::vector<std::wstring> sty, cls, bst;
     std::atomic<bool> ready{false};
 } g_texdb;
 
 struct TexDbJob {
-    std::wstring lsR, fcList;
+    std::wstring lsR;
 };
+
+// Font families as fontconfig (and so XeTeX) sees them. Runs in the background at startup and again
+// whenever Windows reports a font change; the result is posted to the main window as a heap vector.
+static const UINT WM_APP_FONTS = WM_APP + 2;
+struct FontJob {
+    HWND hwnd;
+    std::wstring fcList;
+};
+
+static DWORD WINAPI LoadFontsThread(LPVOID p) {
+    FontJob* job = (FontJob*)p;
+    std::set<std::wstring> fonts;
+    ProcResult r = RunProcess(job->fcList, L": family", L"", 60000);  // argv: ":" "family"
+    std::wstring out = Utf8ToWide(r.output);
+    size_t pos = 0;
+    while (pos < out.size()) {
+        size_t e = out.find(L'\n', pos);
+        if (e == std::wstring::npos) e = out.size();
+        std::wstring line = out.substr(pos, e - pos);
+        size_t a = 0;
+        while (a <= line.size()) {  // "Malgun Gothic,맑은 고딕" -> both names
+            size_t b = line.find(L',', a);
+            if (b == std::wstring::npos) b = line.size();
+            std::wstring f = Trim(line.substr(a, b - a));
+            f = ReplaceAll(f, L"\\-", L"-");
+            if (!f.empty() && f[0] != L'.') fonts.insert(f);
+            a = b + 1;
+        }
+        pos = e + 1;
+    }
+    auto* result = new std::vector<std::wstring>(fonts.begin(), fonts.end());
+    if (!PostMessageW(job->hwnd, WM_APP_FONTS, 0, (LPARAM)result)) delete result;
+    delete job;
+    return 0;
+}
+
+static void StartFontScan() {
+    if (g.fontsLoading || g.fcList.empty()) return;
+    FontJob* job = new FontJob{g.hwnd, g.fcList};
+    HANDLE th = CreateThread(nullptr, 0, LoadFontsThread, job, 0, nullptr);
+    if (th) {
+        CloseHandle(th);
+        g.fontsLoading = true;
+    } else {
+        delete job;
+    }
+}
+
+// fontconfig (used by XeTeX and fc-list) only reads C:\Windows\Fonts in TeX Live's default setup, so fonts
+// installed "for me only" (%LOCALAPPDATA%\Microsoft\Windows\Fonts) are invisible to it. Point
+// FONTCONFIG_FILE at a small wrapper that includes TeX Live's config and adds that folder. The variable is
+// inherited by everything the app launches (latexmk, xelatex, fc-list); TeX Live's own files are untouched.
+static void SetupFontConfig(const std::wstring& texRoot) {
+    wchar_t existing[8];
+    if (GetEnvironmentVariableW(L"FONTCONFIG_FILE", existing, 8) > 0) return;  // respect a user override
+    std::wstring tlConf = JoinPath(texRoot, L"texmf-var\\fonts\\conf\\fonts.conf");
+    if (!FileExists(tlConf)) return;
+    wchar_t local[MAX_PATH];
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, local))) return;
+    std::wstring userFonts = JoinPath(local, L"Microsoft\\Windows\\Fonts");
+    auto xml = [](std::wstring s) {
+        s = ReplaceAll(s, L"\\", L"/");
+        s = ReplaceAll(s, L"&", L"&amp;");
+        s = ReplaceAll(s, L"<", L"&lt;");
+        return ReplaceAll(s, L">", L"&gt;");
+    };
+    std::wstring conf = L"<?xml version=\"1.0\"?>\n<!DOCTYPE fontconfig SYSTEM \"fonts.dtd\">\n"
+                        L"<!-- written by TeX Jopan: TeX Live's fontconfig plus per-user installed fonts -->\n"
+                        L"<fontconfig>\n  <include ignore_missing=\"yes\">" + xml(tlConf) + L"</include>\n"
+                        L"  <dir>" + xml(userFonts) + L"</dir>\n</fontconfig>\n";
+    std::wstring path = JoinPath(DirName(g.settingsPath), L"fonts.conf");
+    if (SaveTextFile(path, conf, false, false)) SetEnvironmentVariableW(L"FONTCONFIG_FILE", path.c_str());
+}
 
 static DWORD WINAPI LoadTexDbThread(LPVOID p) {
     TexDbJob* job = (TexDbJob*)p;
@@ -978,39 +1209,22 @@ static DWORD WINAPI LoadTexDbThread(LPVOID p) {
             pos = e + 1;
         }
     }
-    std::set<std::wstring> fonts;
-    if (!job->fcList.empty()) {
-        ProcResult r = RunProcess(job->fcList, L": family", L"", 60000);
-        std::wstring out = Utf8ToWide(r.output);
-        size_t pos = 0;
-        while (pos < out.size()) {
-            size_t e = out.find(L'\n', pos);
-            if (e == std::wstring::npos) e = out.size();
-            std::wstring line = out.substr(pos, e - pos);
-            size_t a = 0;
-            while (a <= line.size()) {  // "Malgun Gothic,맑은 고딕" -> both names
-                size_t b = line.find(L',', a);
-                if (b == std::wstring::npos) b = line.size();
-                std::wstring f = Trim(line.substr(a, b - a));
-                f = ReplaceAll(f, L"\\-", L"-");
-                if (!f.empty() && f[0] != L'.') fonts.insert(f);
-                a = b + 1;
-            }
-            pos = e + 1;
-        }
-    }
     g_texdb.sty.assign(sty.begin(), sty.end());
     g_texdb.cls.assign(cls.begin(), cls.end());
     g_texdb.bst.assign(bst.begin(), bst.end());
-    g_texdb.fonts.assign(fonts.begin(), fonts.end());
     g_texdb.ready.store(true, std::memory_order_release);
     delete job;
     return 0;
 }
 
+// installed TeX lists once the background load is done (nullptr before that)
+static const std::vector<std::wstring>* TexList(const std::vector<std::wstring>& v) {
+    return g_texdb.ready.load(std::memory_order_acquire) ? &v : nullptr;
+}
+
 // curated names first, then everything installed
 static std::vector<std::wstring> WithInstalled(std::vector<std::wstring> curated, const std::vector<std::wstring>* installed) {
-    if (installed && g_texdb.ready.load(std::memory_order_acquire)) {
+    if (installed) {
         std::set<std::wstring> seen(curated.begin(), curated.end());
         for (auto& s : *installed)
             if (seen.insert(s).second) curated.push_back(s);
@@ -1081,30 +1295,28 @@ static std::vector<std::wstring> ArgumentItems(const std::wstring& rawCmd) {
                               L"chemfig", L"tikz-cd", L"forest", L"circuitikz", L"adjustbox", L"rotating",
                               L"pdflscape", L"colortbl", L"makecell", L"threeparttable", L"diagbox", L"footmisc",
                               L"bookmark", L"csquotes", L"babel", L"polyglossia", L"xetexko", L"luatexko"},
-                             &g_texdb.sty);
+                             TexList(g_texdb.sty));
     if (is({L"documentclass", L"LoadClass"}))
         return WithInstalled({L"article", L"report", L"book", L"oblivoir", L"memoir", L"beamer", L"letter",
                               L"scrartcl", L"scrreprt", L"scrbook", L"amsart", L"amsbook", L"standalone",
                               L"extarticle", L"IEEEtran", L"llncs", L"elsarticle", L"revtex4-2", L"moderncv"},
-                             &g_texdb.cls);
+                             TexList(g_texdb.cls));
     if (is({L"bibliographystyle"}))
         return WithInstalled({L"plain", L"unsrt", L"alpha", L"abbrv", L"ieeetr", L"acm", L"siam", L"apalike",
                               L"plainnat", L"unsrtnat", L"abbrvnat", L"IEEEtran"},
-                             &g_texdb.bst);
+                             TexList(g_texdb.bst));
     if (is({L"input", L"include", L"subfile", L"subfileinclude", L"includeonly", L"InputIfFileExists"}))
         return WorkspaceFiles({L"tex"}, true);
     if (is({L"includegraphics", L"includepdf", L"includesvg"}))
         return WorkspaceFiles({L"png", L"jpg", L"jpeg", L"pdf", L"eps", L"svg", L"gif"}, false);
     if (is({L"bibliography"})) return WorkspaceFiles({L"bib"}, true);
     if (is({L"addbibresource"})) return WorkspaceFiles({L"bib"}, false);
-    if (is({L"setmainhangulfont", L"setsanshangulfont", L"setmonohangulfont", L"setmainfont", L"setsansfont",
-            L"setmonofont", L"fontspec", L"newfontfamily", L"setmathfont", L"hangulfontspec", L"setmainhanjafont",
-            L"setsanshanjafont"})) {
-        if (cmd == L"newfontfamily") return {};  // first argument is a new command name
+    if (IsFontCommand(cmd)) {
+        // \newfontfamily\name{...}: the editor only asks here for the font argument after \name
         return WithInstalled({L"HCR Batang", L"HCR Dotum", L"Noto Serif KR", L"Noto Sans KR", L"Malgun Gothic",
                               L"Batang", L"Dotum", L"UnBatang", L"UnDotum", L"Latin Modern Roman",
                               L"TeX Gyre Termes", L"TeX Gyre Pagella", L"Consolas"},
-                             &g_texdb.fonts);
+                             &g.fonts);  // refreshed on WM_FONTCHANGE
     }
     if (is({L"color", L"textcolor", L"colorbox", L"fcolorbox", L"pagecolor", L"rowcolor", L"cellcolor",
             L"columncolor"})) {
@@ -1213,6 +1425,354 @@ static Editor::DocSymbols CollectDocSymbols() {
         if (!definedNames.count(u)) out.commands.push_back(u);
     out.environments.assign(envs.begin(), envs.end());
     return out;
+}
+
+// ---- details popup: what the project itself says about a command, environment or argument ----
+
+struct Hit {
+    std::wstring rel, text;  // file and its whole text
+    size_t pos = 0;
+};
+static int LineOf(const std::wstring& t, size_t pos) {
+    return 1 + (int)std::count(t.begin(), t.begin() + std::min(pos, t.size()), L'\n');
+}
+static std::wstring LineAt(const std::wstring& t, size_t pos) {
+    size_t a = pos == 0 ? std::wstring::npos : t.rfind(L'\n', pos - 1);
+    a = a == std::wstring::npos ? 0 : a + 1;
+    size_t b = t.find(L'\n', pos);
+    if (b == std::wstring::npos) b = t.size();
+    std::wstring line = Trim(t.substr(a, b - a));
+    if (line.size() > 160) line = line.substr(0, 157) + L"…";
+    return line;
+}
+static std::wstring Where(const Hit& h) { return h.rel + L" : " + std::to_wstring(LineOf(h.text, h.pos)) + L"번째 줄"; }
+static bool TextExt(const std::wstring& rel) {
+    std::wstring e = ExtOf(rel);
+    return e == L"tex" || e == L"sty" || e == L"cls";
+}
+static bool InComment(const std::wstring& t, size_t pos) {
+    size_t a = pos == 0 ? std::wstring::npos : t.rfind(L'\n', pos - 1);
+    for (size_t i = a == std::wstring::npos ? 0 : a + 1; i < pos; i++)
+        if (t[i] == L'%' && (i == 0 || t[i - 1] != L'\\')) return true;
+    return false;
+}
+
+// `token` (e.g. "\foo" or "{name}") directly after one of the definition commands in `defs`,
+// allowing "\newcommand{\foo}", "\newcommand*\foo", "\newtheorem{name}".
+static bool FindDefinition(const std::wstring& token, bool isCommand, const std::set<std::wstring>& defs, Hit& hit) {
+    auto letter = [](wchar_t c) { return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || c == L'@'; };
+    for (auto& kv : g.buffers) {
+        if (!TextExt(kv.first)) continue;
+        std::wstring t = BufferText(kv.first);
+        for (size_t p = t.find(token); p != std::wstring::npos; p = t.find(token, p + 1)) {
+            size_t after = p + token.size();
+            if (isCommand && after < t.size() && letter(t[after])) continue;
+            size_t k = p;
+            while (k > 0 && (t[k - 1] == L' ' || t[k - 1] == L'\t' || t[k - 1] == L'*' || (isCommand && t[k - 1] == L'{'))) k--;
+            size_t e = k;
+            while (k > 0 && letter(t[k - 1])) k--;
+            if (k == 0 || t[k - 1] != L'\\' || !defs.count(t.substr(k, e - k)) || InComment(t, p)) continue;
+            hit = {kv.first, t, k - 1};
+            return true;
+        }
+    }
+    return false;
+}
+
+// Value of `field = {...}` / "..." / 1999 inside one .bib entry, inner braces removed.
+static std::wstring BibField(const std::wstring& entry, const wchar_t* field) {
+    std::wstring low = Lower(entry);
+    std::wstring f = field;
+    for (size_t p = low.find(f); p != std::wstring::npos; p = low.find(f, p + 1)) {
+        if (p > 0 && iswalnum(low[p - 1])) continue;
+        size_t k = p + f.size();
+        while (k < entry.size() && iswspace(entry[k])) k++;
+        if (k >= entry.size() || entry[k] != L'=') continue;
+        k++;
+        while (k < entry.size() && iswspace(entry[k])) k++;
+        std::wstring v;
+        if (k < entry.size() && entry[k] == L'{') {
+            int depth = 0;
+            for (; k < entry.size(); k++) {
+                if (entry[k] == L'{') { if (depth++ == 0) continue; }
+                else if (entry[k] == L'}' && --depth == 0) break;
+                v += entry[k];
+            }
+        } else if (k < entry.size() && entry[k] == L'"') {
+            size_t e = entry.find(L'"', k + 1);
+            v = entry.substr(k + 1, e == std::wstring::npos ? std::wstring::npos : e - k - 1);
+        } else {
+            while (k < entry.size() && entry[k] != L',' && entry[k] != L'\n' && entry[k] != L'}') v += entry[k++];
+        }
+        // drop BibTeX markup: {\TeX}book -> TeXbook, {\"o} -> o, \emph{x} -> x, ~ -> space
+        std::wstring plain;
+        for (size_t i = 0; i < v.size(); i++) {
+            wchar_t c = v[i];
+            if (c == L'{' || c == L'}') continue;
+            if (c == L'~') c = L' ';
+            if (c == L'\\' && i + 1 < v.size()) {
+                size_t e = i + 1;
+                while (e < v.size() && iswalpha(v[e])) e++;
+                std::wstring word = v.substr(i + 1, e - i - 1);
+                if (word == L"TeX" || word == L"LaTeX" || word == L"BibTeX") plain += word;
+                i = word.empty() ? i + 1 : e - 1;  // an accent command such as \" drops its symbol
+                continue;
+            }
+            plain += c;
+        }
+        v = plain;
+        std::wstring out;
+        for (wchar_t c : v) {  // collapse whitespace
+            if (iswspace(c)) { if (!out.empty() && out.back() != L' ') out += L' '; }
+            else out += c;
+        }
+        return Trim(out);
+    }
+    return L"";
+}
+
+// xcolor colour name (with "red!30" / "red!30!blue" mixes and \definecolor) -> COLORREF
+static bool ColorValue(const std::wstring& spec, COLORREF& out, std::wstring& source, int depth = 0) {
+    static const std::map<std::wstring, COLORREF> base = {
+        {L"red", RGB(255, 0, 0)},       {L"green", RGB(0, 255, 0)},       {L"blue", RGB(0, 0, 255)},
+        {L"cyan", RGB(0, 255, 255)},    {L"magenta", RGB(255, 0, 255)},   {L"yellow", RGB(255, 255, 0)},
+        {L"black", RGB(0, 0, 0)},       {L"white", RGB(255, 255, 255)},   {L"gray", RGB(128, 128, 128)},
+        {L"darkgray", RGB(64, 64, 64)}, {L"lightgray", RGB(191, 191, 191)}, {L"brown", RGB(191, 128, 64)},
+        {L"lime", RGB(191, 255, 0)},    {L"olive", RGB(128, 128, 0)},     {L"orange", RGB(255, 128, 0)},
+        {L"pink", RGB(255, 191, 191)},  {L"purple", RGB(191, 0, 64)},     {L"teal", RGB(0, 128, 128)},
+        {L"violet", RGB(128, 0, 128)}};
+    if (depth > 4) return false;
+    size_t bang = spec.find(L'!');
+    if (bang != std::wstring::npos) {  // a!p!b = p% of a + (100-p)% of b (b = white by default)
+        std::wstring a = spec.substr(0, bang), rest = spec.substr(bang + 1), b = L"white";
+        size_t bang2 = rest.find(L'!');
+        if (bang2 != std::wstring::npos) {
+            b = rest.substr(bang2 + 1);
+            rest = rest.substr(0, bang2);
+        }
+        COLORREF ca, cb;
+        std::wstring src;
+        if (!ColorValue(a, ca, src, depth + 1) || !ColorValue(b, cb, src, depth + 1)) return false;
+        double pct = std::max(0.0, std::min(100.0, _wtof(rest.c_str()))) / 100.0;
+        auto mix = [&](int x, int y) { return (int)(x * pct + y * (1 - pct) + 0.5); };
+        out = RGB(mix(GetRValue(ca), GetRValue(cb)), mix(GetGValue(ca), GetGValue(cb)), mix(GetBValue(ca), GetBValue(cb)));
+        source = L"xcolor 혼합색: " + a + L" " + rest + L"% + " + b;
+        return true;
+    }
+    Hit h;
+    if (FindDefinition(L"{" + spec + L"}", false, {L"definecolor", L"colorlet"}, h)) {
+        // \definecolor{name}{model}{values}
+        size_t p = h.text.find(L'}', h.pos);
+        auto arg = [&](size_t& k) {
+            size_t a = h.text.find(L'{', k), b = a == std::wstring::npos ? a : h.text.find(L'}', a);
+            if (b == std::wstring::npos) return std::wstring();
+            k = b + 1;
+            return Trim(h.text.substr(a + 1, b - a - 1));
+        };
+        size_t k = p + 1;
+        std::wstring model = arg(k), vals = arg(k);
+        source = Where(h);
+        if (h.text.compare(h.pos, 9, L"\\colorlet") == 0) {  // \colorlet{name}{other!30}
+            std::wstring ignored;
+            return ColorValue(model, out, ignored, depth + 1);
+        }
+        std::vector<double> v;
+        for (size_t a = 0; a <= vals.size();) {
+            size_t b = vals.find(L',', a);
+            if (b == std::wstring::npos) b = vals.size();
+            v.push_back(_wtof(Trim(vals.substr(a, b - a)).c_str()));
+            a = b + 1;
+        }
+        auto c255 = [](double x) { return (int)std::max(0.0, std::min(255.0, x * 255 + 0.5)); };
+        if (model == L"HTML" && vals.size() == 6) {
+            unsigned x = wcstoul(vals.c_str(), nullptr, 16);
+            out = RGB((x >> 16) & 255, (x >> 8) & 255, x & 255);
+        } else if (model == L"RGB" && v.size() == 3) out = RGB((int)v[0], (int)v[1], (int)v[2]);
+        else if (model == L"rgb" && v.size() == 3) out = RGB(c255(v[0]), c255(v[1]), c255(v[2]));
+        else if (model == L"gray" && v.size() == 1) out = RGB(c255(v[0]), c255(v[0]), c255(v[0]));
+        else if (model == L"cmyk" && v.size() == 4)
+            out = RGB(c255((1 - v[0]) * (1 - v[3])), c255((1 - v[1]) * (1 - v[3])), c255((1 - v[2]) * (1 - v[3])));
+        else return false;
+        return true;
+    }
+    auto it = base.find(spec);
+    if (it == base.end()) return false;
+    out = it->second;
+    source = L"xcolor 기본 색";
+    return true;
+}
+
+static bool IsOneOf(const std::wstring& s, std::initializer_list<const wchar_t*> names) {
+    for (auto n : names)
+        if (s == n) return true;
+    return false;
+}
+
+static bool ProjectDetail(int kind, const std::wstring& cmd, const std::wstring& value, Detail& d) {
+    static const std::set<std::wstring> cmdDefs = {L"newcommand", L"renewcommand", L"providecommand",
+                                                   L"DeclareRobustCommand", L"DeclareMathOperator", L"def",
+                                                   L"NewDocumentCommand", L"RenewDocumentCommand",
+                                                   L"ProvideDocumentCommand", L"newrobustcmd", L"let"};
+    static const std::set<std::wstring> envDefs = {L"newenvironment", L"renewenvironment", L"NewDocumentEnvironment",
+                                                   L"newtheorem", L"declaretheorem", L"newtcolorbox"};
+    Hit h;
+    if (kind == 0) {
+        if (!FindDefinition(L"\\" + value, true, cmdDefs, h)) return false;
+        d.title = L"\\" + value;
+        d.body = L"이 프로젝트에서 직접 정의한 명령입니다.";
+        DocEntry e;
+        if (LookupCommand(value, e)) d.body += L"\n원래 LaTeX 뜻: " + e.desc;
+        d.example = LineAt(h.text, h.pos);
+        d.note = L"정의 위치: " + Where(h);
+        return true;
+    }
+    if (kind == 1) {
+        if (!FindDefinition(L"{" + value + L"}", false, envDefs, h)) return false;
+        d.title = L"\\begin{" + value + L"} … \\end{" + value + L"}";
+        d.body = h.text.compare(h.pos, 11, L"\\newtheorem") == 0 ? L"이 프로젝트에서 \\newtheorem으로 만든 정리형 환경입니다."
+                                                                 : L"이 프로젝트에서 직접 정의한 환경입니다.";
+        d.example = LineAt(h.text, h.pos);
+        d.note = L"정의 위치: " + Where(h);
+        return true;
+    }
+    if (IsOneOf(cmd, {L"ref", L"eqref", L"pageref", L"autoref", L"autopageref", L"cref", L"Cref", L"crefrange",
+                      L"vref", L"nameref", L"labelcref", L"hyperref", L"label"})) {
+        d.title = L"\\label{" + value + L"}";
+        std::wstring token = L"\\label{" + value + L"}";
+        for (auto& kv : g.buffers) {
+            if (ExtOf(kv.first) != L"tex") continue;
+            std::wstring t = BufferText(kv.first);
+            size_t p = t.find(token);
+            if (p == std::wstring::npos) continue;
+            static const std::pair<const wchar_t*, const wchar_t*> kinds[] = {
+                {L"sec", L"절"}, {L"ssec", L"소절"}, {L"subsec", L"소절"}, {L"ch", L"장"}, {L"chap", L"장"},
+                {L"fig", L"그림"}, {L"tab", L"표"}, {L"eq", L"수식"}, {L"thm", L"정리"}, {L"lem", L"보조정리"},
+                {L"def", L"정의"}, {L"app", L"부록"}, {L"lst", L"코드"}, {L"alg", L"알고리즘"}};
+            std::wstring prefix = value.substr(0, value.find(L':'));
+            d.body = L"이 이름표가 붙은 곳을 참조합니다.";
+            for (auto& k : kinds)
+                if (value.find(L':') != std::wstring::npos && prefix == k.first)
+                    d.body = std::wstring(L"참조 대상: ") + k.second + L" — 번호가 자동으로 들어갑니다.";
+            // the label's line, with the line before it for context
+            size_t ls = p == 0 ? std::wstring::npos : t.rfind(L'\n', p - 1);
+            std::wstring prev = (ls == std::wstring::npos || ls == 0) ? L"" : LineAt(t, ls);
+            std::wstring cur = LineAt(t, p);
+            d.example = (prev.empty() || cur.find(L"\\caption") != std::wstring::npos || cur.find(L"section") != std::wstring::npos)
+                            ? cur : prev + L"\n" + cur;
+            d.note = L"위치: " + Where({kv.first, t, p});
+            return true;
+        }
+        if (cmd == L"label") return false;
+        d.body = L"이 이름의 \\label을 프로젝트에서 찾을 수 없습니다. 이대로 컴파일하면 ??로 나옵니다.";
+        return true;
+    }
+    if (IsOneOf(cmd, {L"cite", L"citep", L"citet", L"citealp", L"citealt", L"citeauthor", L"citeyear", L"parencite",
+                      L"Parencite", L"textcite", L"Textcite", L"autocite", L"Autocite", L"footcite", L"supercite",
+                      L"smartcite", L"fullcite", L"nocite", L"cites", L"Cite"})) {
+        if (value == L"*") return false;
+        d.title = value;
+        for (auto& kv : g.buffers) {
+            std::wstring ext = ExtOf(kv.first);
+            if (ext != L"bib" && ext != L"tex") continue;
+            std::wstring t = BufferText(kv.first);
+            for (size_t p = t.find(value); p != std::wstring::npos; p = t.find(value, p + 1)) {
+                size_t a = p, b = p + value.size();
+                while (a > 0 && iswspace(t[a - 1])) a--;
+                while (b < t.size() && iswspace(t[b])) b++;
+                if (ext == L"bib") {
+                    if (a == 0 || t[a - 1] != L'{' || b >= t.size() || t[b] != L',') continue;
+                    size_t at = t.rfind(L'@', a - 1);
+                    if (at == std::wstring::npos) continue;
+                    std::wstring type = Lower(Trim(t.substr(at + 1, a - 1 - at - 1)));
+                    size_t end = t.find(L"\n@", b);
+                    std::wstring entry = t.substr(b, end == std::wstring::npos ? std::wstring::npos : end - b);
+                    std::wstring title = BibField(entry, L"title"), author = BibField(entry, L"author"),
+                                 year = BibField(entry, L"year"), where = BibField(entry, L"journal");
+                    if (where.empty()) where = BibField(entry, L"booktitle");
+                    if (where.empty()) where = BibField(entry, L"publisher");
+                    if (year.empty()) year = BibField(entry, L"date");
+                    author = ReplaceAll(author, L" and ", L", ");
+                    d.body = title.empty() ? L"(제목 없음)" : title;
+                    std::wstring info;
+                    if (!author.empty()) info += L"저자: " + author;
+                    if (!year.empty()) info += (info.empty() ? L"" : L"\n") + (L"연도: " + year);
+                    if (!where.empty()) info += (info.empty() ? L"" : L"\n") + (L"출처: " + where);
+                    d.example = info;
+                    d.note = L"@" + type + L" · " + Where({kv.first, t, at});
+                    return true;
+                }
+                // \bibitem{key} text
+                if (a < 9 || t.compare(a - 1, 1, L"{") != 0 || t.rfind(L"\\bibitem", a) == std::wstring::npos) continue;
+                size_t bi = t.rfind(L"\\bibitem", a);
+                if (a - bi > 40 || b >= t.size() || t[b] != L'}') continue;
+                d.body = LineAt(t, b + 1).substr(0);
+                d.note = L"\\bibitem · " + Where({kv.first, t, bi});
+                return true;
+            }
+        }
+        d.body = L"이 키는 .bib 파일이나 \\bibitem에서 찾을 수 없습니다. 이대로 컴파일하면 [?]로 나옵니다.";
+        return true;
+    }
+    if (IsFontCommand(cmd)) {
+        d.title = value;
+        d.fontFamily = value;
+        if (g.fonts.empty()) d.body = L"글꼴 목록을 불러오는 중입니다.";
+        else if (std::find(g.fonts.begin(), g.fonts.end(), value) != g.fonts.end())
+            d.body = L"설치된 글꼴입니다. 아래는 이 글꼴로 쓴 예시입니다.";
+        else
+            d.body = L"XeLaTeX/LuaLaTeX가 찾을 수 있는 글꼴 목록에 없습니다. 컴파일하면 글꼴을 찾지 못한다는 오류가 납니다.";
+        d.note = L"XeLaTeX · LuaLaTeX에서 사용";
+        return true;
+    }
+    if (IsOneOf(cmd, {L"color", L"textcolor", L"colorbox", L"fcolorbox", L"pagecolor", L"rowcolor", L"cellcolor",
+                      L"columncolor", L"colorlet"})) {
+        COLORREF c;
+        std::wstring source;
+        if (!ColorValue(value, c, source)) return false;
+        d.title = value;
+        d.swatch = c;
+        d.body = Format(L"RGB(%d, %d, %d) · #%02X%02X%02X", GetRValue(c), GetGValue(c), GetBValue(c), GetRValue(c),
+                        GetGValue(c), GetBValue(c));
+        d.note = source;
+        return true;
+    }
+    if (IsOneOf(cmd, {L"input", L"include", L"subfile", L"subfileinclude", L"includeonly", L"InputIfFileExists",
+                      L"includegraphics", L"includepdf", L"includesvg", L"bibliography", L"addbibresource"})) {
+        std::wstring rel = NormJoinRel(MainDirRel(), value);
+        std::vector<std::wstring> tries = {rel};
+        if (ExtOf(rel).empty()) {
+            if (IsOneOf(cmd, {L"includegraphics", L"includepdf", L"includesvg"}))
+                for (auto x : {L".pdf", L".png", L".jpg", L".jpeg", L".eps", L".svg"}) tries.push_back(rel + x);
+            else tries.push_back(rel + (cmd == L"bibliography" ? L".bib" : L".tex"));
+        }
+        d.title = value;
+        for (auto& r : tries)
+            for (auto& f : g.fileList)
+                if (f.rel == r) {
+                    d.body = L"작업 폴더의 파일입니다.";
+                    if (ExtOf(r) == L"tex") {
+                        std::wstring t = BufferText(r), head;
+                        int lines = 0;
+                        for (size_t a = 0; a < t.size() && lines < 4;) {
+                            size_t b = t.find(L'\n', a);
+                            if (b == std::wstring::npos) b = t.size();
+                            std::wstring l = Trim(t.substr(a, b - a));
+                            if (!l.empty()) {
+                                head += (lines ? L"\n" : L"") + l;
+                                lines++;
+                            }
+                            a = b + 1;
+                        }
+                        d.example = head;
+                    }
+                    d.note = L"경로: " + r;
+                    return true;
+                }
+        d.body = L"작업 폴더에서 이 파일을 찾을 수 없습니다(컴파일 대상 폴더 기준 경로).";
+        d.note = L"찾은 경로: " + rel;
+        return true;
+    }
+    return false;
 }
 
 // ------------------------------------------------------------------ compile
@@ -1450,22 +2010,59 @@ static std::vector<std::wstring> PickImages() {
     return out;
 }
 
-static void ImportFiles(const std::vector<std::wstring>& paths) {
-    int count = 0;
+// Copies files into the workspace, replacing files of the same name.
+// folder: workspace-relative folder to copy into (a drop on the file tree). Without one, a file whose
+// name already exists once in the workspace replaces that file; others go to images\ or the root.
+static void ImportFiles(const std::vector<std::wstring>& paths, const std::wstring* folder = nullptr) {
+    int added = 0, replaced = 0;
+    std::vector<std::wstring> failed;
+    bool image = false;
     for (auto& src : paths) {
         std::wstring ext = ExtOf(src);
-        std::wstring destDir;
-        if (IsAssetExt(ext)) destDir = JoinPath(g.workspace, L"images");
-        else if (IsTextExt(ext)) destDir = g.workspace;
-        else continue;
-        if (IsInside(FullPath(src), g.workspace)) { count++; continue; }
-        EnsureDir(destDir);
-        if (CopyFileW(src.c_str(), JoinPath(destDir, BaseName(src)).c_str(), FALSE)) count++;
+        if (!IsAssetExt(ext) && !IsTextExt(ext)) continue;
+        if (IsInside(FullPath(src), g.workspace)) continue;  // already here
+        std::wstring dest;
+        if (folder) {
+            dest = JoinPath(folder->empty() ? g.workspace : AbsOf(*folder), BaseName(src));
+        } else {
+            std::wstring match;
+            int n = 0;
+            for (auto& f : g.fileList)
+                if (Lower(BaseName(f.rel)) == Lower(BaseName(src))) {
+                    match = f.rel;
+                    n++;
+                }
+            if (n == 1) dest = AbsOf(match);
+            else dest = JoinPath(IsAssetExt(ext) ? JoinPath(g.workspace, L"images") : g.workspace, BaseName(src));
+        }
+        bool existed = FileExists(dest);
+        EnsureDir(DirName(dest));
+        if (existed) {  // a read-only copy would refuse to be replaced
+            DWORD a = GetFileAttributesW(dest.c_str());
+            if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_READONLY))
+                SetFileAttributesW(dest.c_str(), a & ~FILE_ATTRIBUTE_READONLY);
+        }
+        if (!CopyFileW(src.c_str(), dest.c_str(), FALSE)) {
+            failed.push_back(BaseName(src));
+            continue;
+        }
+        if (existed) replaced++;
+        else added++;
+        image = image || IsAssetExt(ext);
     }
-    if (count) {
-        LoadFiles();
-        SetStatus(Format(L"파일 %d개를 추가했습니다. 파일 목록에서 그림을 더블클릭하면 \\includegraphics가 들어갑니다.", count));
+    CheckDiskChanges();  // shows the new files and reloads open ones that were replaced
+    std::wstring msg;
+    if (added && replaced) msg = Format(L"파일 %d개를 추가하고 %d개를 덮어썼습니다.", added, replaced);
+    else if (added) msg = Format(L"파일 %d개를 추가했습니다.", added);
+    else if (replaced) msg = Format(L"파일 %d개를 덮어썼습니다.", replaced);
+    if (added && image) msg += L" 파일 목록에서 그림을 더블클릭하면 \\includegraphics가 들어갑니다.";
+    if (!failed.empty()) {
+        std::wstring names;
+        for (auto& f : failed) names += (names.empty() ? L"" : L", ") + f;
+        if (!msg.empty()) msg += L" ";
+        msg += L"복사하지 못한 파일: " + names + L" (다른 프로그램이 쓰고 있는지 확인하세요)";
     }
+    if (!msg.empty()) SetStatus(msg);
 }
 
 static void NewFile() {
@@ -2170,8 +2767,32 @@ static void CreateControls() {
     ApplyFonts();
 }
 
+// Layout moves every child through one DeferWindowPos batch, so a resize never shows
+// half-moved controls (the cause of trails while dragging the splitter).
+static HDWP g_dwp = nullptr;
+static void MoveChild(HWND h, int x, int y, int w, int hgt, BOOL) {
+    // Panes whose size changes are fully repainted (SWP_NOCOPYBITS: no stale copy of the old contents).
+    // Buttons and labels only move, so their pixels are copied instead of redrawn (redrawing the GDI+
+    // rounded buttons on every drag step was the most expensive part of a splitter drag).
+    bool pane = h == g.editor.Hwnd() || h == g.pdf.Hwnd() || h == g.tabs.Hwnd() || h == g.issues || h == g.files ||
+                h == g.outline;
+    UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | (pane ? SWP_NOCOPYBITS : 0);
+    if (g_dwp)
+        g_dwp = DeferWindowPos(g_dwp, h, nullptr, x, y, w, hgt, flags);
+    else MoveWindow(h, x, y, w, hgt, TRUE);
+}
+
+static void LayoutChildren();
+
 static void Layout() {
     if (!g.status) return;
+    g_dwp = BeginDeferWindowPos(32);
+    LayoutChildren();
+    if (g_dwp) EndDeferWindowPos(g_dwp);
+    g_dwp = nullptr;
+}
+
+static void LayoutChildren() {
     RECT rc;
     GetClientRect(g.hwnd, &rc);
     SendMessageW(g.status, WM_SIZE, 0, 0);
@@ -2189,7 +2810,7 @@ static void Layout() {
     auto place = [&](HWND h, int w, int height = 0) {
         // combo boxes size their own edit field; centre them vertically
         int y = height ? top + (btnH - S(24)) / 2 : top;
-        MoveWindow(h, x, y, w, height ? height : btnH, TRUE);
+        MoveChild(h, x, y, w, height ? height : btnH, TRUE);
         x += w + pad;
     };
     auto sep = [&]() {
@@ -2226,17 +2847,17 @@ static void Layout() {
     int headH = tabH, innerW = sideW - 1, padL = S(14);
     int avail = y1 - y0;
     int filesH = std::max(S(80), avail * 50 / 100 - headH);
-    MoveWindow(g.lblFiles, padL, y0, innerW - padL - S(34), headH, TRUE);
-    MoveWindow(g.btnNewFile, innerW - S(32), y0 + (headH - S(24)) / 2, S(24), S(24), TRUE);
-    MoveWindow(g.files, S(4), y0 + headH, innerW - S(4), filesH, TRUE);
+    MoveChild(g.lblFiles, padL, y0, innerW - padL - S(34), headH, TRUE);
+    MoveChild(g.btnNewFile, innerW - S(32), y0 + (headH - S(24)) / 2, S(24), S(24), TRUE);
+    MoveChild(g.files, S(4), y0 + headH, innerW - S(4), filesH, TRUE);
     int oy = y0 + headH + filesH;
-    MoveWindow(g.lblOutline, padL, oy, innerW - padL, headH, TRUE);
-    MoveWindow(g.outline, 0, oy + headH, innerW, std::max(0, y1 - oy - headH), TRUE);
-    MoveWindow(g.tabs.Hwnd(), editX, y0, editW, tabH, TRUE);
-    MoveWindow(g.editor.Hwnd(), editX, y0 + tabH, editW, std::max(0, avail - issuesH - tabH), TRUE);
+    MoveChild(g.lblOutline, padL, oy, innerW - padL, headH, TRUE);
+    MoveChild(g.outline, 0, oy + headH, innerW, std::max(0, y1 - oy - headH), TRUE);
+    MoveChild(g.tabs.Hwnd(), editX, y0, editW, tabH, TRUE);
+    MoveChild(g.editor.Hwnd(), editX, y0 + tabH, editW, std::max(0, avail - issuesH - tabH), TRUE);
     ShowWindow(g.issues, g.showIssues ? SW_SHOW : SW_HIDE);
     if (g.showIssues) {
-        MoveWindow(g.issues, editX, y1 - issuesH, editW, issuesH, TRUE);
+        MoveChild(g.issues, editX, y1 - issuesH, editW, issuesH, TRUE);
         int rest = editW - S(52) - S(120) - GetSystemMetrics(SM_CXVSCROLL) - S(6);
         ListView_SetColumnWidth(g.issues, 0, S(52));
         ListView_SetColumnWidth(g.issues, 1, S(120));
@@ -2246,7 +2867,7 @@ static void Layout() {
     int pbH = S(26), pbY = y0 + (tabH - pbH) / 2;  // PDF toolbar lines up with the tab strip
     x = pdfX + S(4);
     auto placePdf = [&](HWND h, int w) {
-        MoveWindow(h, x, pbY, w, pbH, TRUE);
+        MoveChild(h, x, pbY, w, pbH, TRUE);
         x += w + S(4);
     };
     placePdf(g.btnZoomOut, S(28));
@@ -2254,10 +2875,10 @@ static void Layout() {
     placePdf(g.btnZoomIn, S(28));
     placePdf(g.btnFit, S(64));
     int right = rc.right - S(4);
-    MoveWindow(g.btnOpenPdf, right - S(72), pbY, S(72), pbH, TRUE);
-    MoveWindow(g.btnSync, right - S(72) - S(4) - S(120), pbY, S(120), pbH, TRUE);
+    MoveChild(g.btnOpenPdf, right - S(72), pbY, S(72), pbH, TRUE);
+    MoveChild(g.btnSync, right - S(72) - S(4) - S(120), pbY, S(120), pbH, TRUE);
     int pdfTop = y0 + tabH;
-    MoveWindow(g.pdf.Hwnd(), pdfX, pdfTop, pdfW, std::max(0, y1 - pdfTop), TRUE);
+    MoveChild(g.pdf.Hwnd(), pdfX, pdfTop, pdfW, std::max(0, y1 - pdfTop), TRUE);
     InvalidateRect(g.hwnd, &g.splitter, TRUE);
 }
 
@@ -2592,6 +3213,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         };
         g.editor.getArgumentItems = ArgumentItems;
         g.editor.getDocumentSymbols = CollectDocSymbols;
+        g.editor.getProjectDetail = ProjectDetail;
         g.pdf.onDoubleClick = SyncFromPdf;
         g.pdf.onPageChanged = [](int cur, int total) {
             std::wstring t = total ? Format(L"%d / %d쪽", cur, total) : L"";
@@ -2636,8 +3258,37 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             RefreshOutline();
             // Typing \documentclass (or a % !TEX root line) retargets compilation right away.
             SetCompileTarget(ResolveTarget(g.current));
+        } else if (wp == TIMER_FONTS) {
+            KillTimer(h, TIMER_FONTS);
+            if (g.fontsLoading) g.fontsRescan = true;
+            else StartFontScan();
+        } else if (wp == TIMER_DISK) {
+            KillTimer(h, TIMER_DISK);
+            CheckDiskChanges();
         }
         return 0;
+    case WM_APP_DISK:
+        // changes come in bursts (a copy writes a file in pieces): look once things settle
+        SetTimer(h, TIMER_DISK, 300, nullptr);
+        return 0;
+    case WM_ACTIVATEAPP:
+        if (wp) SetTimer(h, TIMER_DISK, 100, nullptr);  // back from Explorer etc.: in case the watcher missed it
+        break;
+    case WM_FONTCHANGE:
+        // A font was installed or removed: refresh the completion list shortly after (installs come in bursts).
+        SetTimer(h, TIMER_FONTS, 1500, nullptr);
+        return 0;
+    case WM_APP_FONTS: {
+        auto* list = (std::vector<std::wstring>*)lp;
+        g.fonts.swap(*list);
+        delete list;
+        g.fontsLoading = false;
+        if (g.fontsRescan) {
+            g.fontsRescan = false;
+            StartFontScan();
+        }
+        return 0;
+    }
     case WM_APP_COMPILED:
         OnCompiled((CompileJob*)lp);
         return 0;
@@ -2665,8 +3316,15 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             GetClientRect(h, &rc);
             int x = (short)LOWORD(lp);
             int w = rc.right - x - S(3);
-            g.pdfW96 = std::max(240, MulDiv(w, 96, g.dpi));
+            int newW = std::max(240, MulDiv(w, 96, g.dpi));
+            if (newW == g.pdfW96) return 0;
+            g.pdfW96 = newW;
             Layout();
+            // Paint what the move invalidated right away instead of after the mouse stops: Windows defers
+            // WM_PAINT behind input, which left stale pixels behind while dragging. Only the resized
+            // panes and the uncovered background need it; moved buttons already have their pixels.
+            for (HWND w : {h, g.tabs.Hwnd(), g.editor.Hwnd(), g.editor.Sci(), g.issues, g.pdf.Hwnd(), g.status})
+                UpdateWindow(w);
         }
         return 0;
     case WM_LBUTTONUP:
@@ -2744,11 +3402,38 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             wchar_t buf[MAX_PATH * 2];
             if (DragQueryFileW(drop, i, buf, MAX_PATH * 2)) paths.push_back(buf);
         }
+        // dropped on a folder or file in the file tree: copy into that folder
+        // (screen position of the drop, checked to be over the tree itself and not a window covering it)
+        DWORD mp = GetMessagePos();
+        POINT pt = {(short)LOWORD(mp), (short)HIWORD(mp)};
+        bool onTree = false;
+        std::wstring folder;
+        if (g.files && WindowFromPoint(pt) == g.files) {
+            ScreenToClient(g.files, &pt);
+            TVHITTESTINFO hti = {};
+            hti.pt = pt;
+            HTREEITEM item = TreeView_HitTest(g.files, &hti);
+            if (item && (hti.flags & (TVHT_ONITEM | TVHT_ONITEMINDENT | TVHT_ONITEMRIGHT))) {
+                TVITEMW tvi = {};
+                tvi.mask = TVIF_PARAM;
+                tvi.hItem = item;
+                if (TreeView_GetItem(g.files, &tvi)) {
+                    LPARAM p = tvi.lParam;
+                    if (p >= 0 && (size_t)p < g.fileList.size()) {
+                        folder = DirName(g.fileList[p].rel);
+                        onTree = true;
+                    } else if (p < 0 && (size_t)(-1 - p) < g.folderPaths.size()) {
+                        folder = g.folderPaths[-1 - p];
+                        onTree = true;
+                    }
+                }
+            }
+        }
         DragFinish(drop);
         if (paths.size() == 1 && DirExists(paths[0])) {
             if (ConfirmDiscard()) OpenWorkspace(paths[0], L"main.tex");
         } else {
-            ImportFiles(paths);
+            ImportFiles(paths, onTree ? &folder : nullptr);
         }
         return 0;
     }
@@ -2808,16 +3493,21 @@ static void LocateTools() {
     if (g.gs.empty()) g.gs = FindOnPath(L"mgs.exe");  // MiKTeX
     g.pdf.SetGhostscript(g.gs);
 
-    // Load the installed package/class/font lists for completion in the background.
+    // Let XeTeX and fc-list see per-user installed fonts too (before anything is launched).
+    std::wstring texRoot = g.latexmk.empty() ? std::wstring() : DirName(DirName(DirName(g.latexmk)));
+    if (!texRoot.empty()) SetupFontConfig(texRoot);
+
+    // Load the installed package/class lists and the font list for completion in the background.
     TexDbJob* job = new TexDbJob();
-    if (!g.latexmk.empty()) {
-        std::wstring lsR = JoinPath(DirName(DirName(DirName(g.latexmk))), L"texmf-dist\\ls-R");
+    if (!texRoot.empty()) {
+        std::wstring lsR = JoinPath(texRoot, L"texmf-dist\\ls-R");
         if (FileExists(lsR)) job->lsR = lsR;
     }
-    job->fcList = FindOnPath(L"fc-list.exe");
     HANDLE th = CreateThread(nullptr, 0, LoadTexDbThread, job, 0, nullptr);
     if (th) CloseHandle(th);
     else delete job;
+    g.fcList = FindOnPath(L"fc-list.exe");
+    StartFontScan();
 }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {

@@ -1,7 +1,10 @@
 #include "editor.h"
 #include "theme.h"
+#include "latexdocs.h"
 #include <commctrl.h>
 #include <algorithm>
+#include <climits>
+#include <cstdlib>
 #include <regex>
 #include <set>
 
@@ -15,6 +18,7 @@ extern const Lexilla::LexerModule lmLatex;   // lexilla/lexers/LexLaTeX.cxx
 static const wchar_t* kClass = L"TeXJopanEditor";
 static const UINT WM_APP_ACCEPT = WM_APP + 61;
 static const UINT_PTR TIMER_FLASH = 12;
+static const UINT_PTR TIMER_DETAIL = 13;  // hides the details panel once the completion list is gone
 static const wchar_t CUR = 0x2038;
 
 // markers
@@ -120,6 +124,12 @@ static const wchar_t* kCommands[] = {
     // fonts (kotex / fontspec)
     L"setmainhangulfont{#}", L"setsanshangulfont{#}", L"setmonohangulfont{#}", L"setmainfont{#}",
     L"setsansfont{#}", L"setmonofont{#}", L"fontspec{#}", L"newfontfamily{#}{}", L"hangulfontspec{#}",
+    L"setmainhanjafont{#}", L"setsanshanjafont{#}", L"setmonohanjafont{#}", L"hanjafontspec{#}",
+    L"setmainfallbackfont{#}", L"newfontface{#}{}", L"newhangulfontfamily{#}{}", L"newhanjafontfamily{#}{}",
+    L"setmathfont{#}", L"setmathrm{#}", L"babelfont{#}{}", L"setmathhangulfont{#}", L"IfFontExistsTF{#}{}{}",
+    L"setmainjfont{#}", L"setsansjfont{#}", L"setmonojfont{#}", L"newjfontfamily{#}{}", L"jfontspec{#}",
+    L"setCJKmainfont{#}", L"setCJKsansfont{#}", L"setCJKmonofont{#}", L"setCJKfamilyfont{#}{}",
+    L"newCJKfontfamily{#}{}", L"CJKfontspec{#}", L"setmathsfont(Digits,Latin){#}", L"setallmainfonts(Digits,Latin){#}",
     // beamer / tikz / misc
     L"frametitle{#}", L"framesubtitle{#}", L"pause", L"alert{#}", L"usetheme{#}", L"usecolortheme{#}",
     L"usefonttheme{#}", L"institute{#}", L"titlepage", L"tikz{#}", L"usetikzlibrary{#}", L"draw ", L"node ",
@@ -159,6 +169,7 @@ static bool IsAsciiAlpha(int c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && 
 
 bool Editor::Register(HINSTANCE inst) {
     Scintilla_RegisterClasses(inst);
+    DetailPopup::Register(inst);
     WNDCLASSEXW wc = {sizeof(wc)};
     wc.lpfnWndProc = WndProc;
     wc.hInstance = inst;
@@ -179,8 +190,16 @@ HWND Editor::Create(HWND parent, int id) {
                             10, m_hwnd, (HMENU)1, inst, nullptr);
     m_fn = (void*)SendMessageW(m_sci, SCI_GETDIRECTFUNCTION, 0, 0);
     m_ptr = (intptr_t)SendMessageW(m_sci, SCI_GETDIRECTPOINTER, 0, 0);
+    SetWindowSubclass(m_sci, SciSubclass, 1, (DWORD_PTR)this);
 
-    Call(SCI_SETTECHNOLOGY, SC_TECHNOLOGY_DIRECTWRITE);
+    // DirectWrite text drawn into a GDI DC: same text quality as SC_TECHNOLOGY_DIRECTWRITE, but no
+    // swap-chain present, so a repaint never waits for the monitor's vsync (that made resizing lag).
+    Call(SCI_SETTECHNOLOGY, SC_TECHNOLOGY_DIRECTWRITEDC);
+    // Lay out wrapped lines on several threads: keeps repaint fast while the pane width changes.
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    Call(SCI_SETLAYOUTTHREADS, std::max<DWORD>(1, std::min<DWORD>(si.dwNumberOfProcessors, 8)));
+    Call(SCI_SETLAYOUTCACHE, SC_CACHE_PAGE);
     Call(SCI_SETIMEINTERACTION, SC_IME_INLINE);   // compose Hangul in place, not in a floating IME window
     Call(SCI_SETPASTECONVERTENDINGS, 1);
     Call(SCI_SETMODEVENTMASK, SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT);
@@ -212,6 +231,7 @@ HWND Editor::Create(HWND parent, int id) {
     Call(SCI_AUTOCSETMAXHEIGHT, 12);
     Call(SCI_AUTOCSETMAXWIDTH, 60);
     Call(SCI_AUTOCSETTYPESEPARATOR, 0);  // '?' may legitimately appear in items
+    Call(SCI_SETMOUSEDWELLTIME, 600);    // hover over a command -> details popup
 
     // annotations (compile errors shown under the line)
     Call(SCI_ANNOTATIONSETVISIBLE, ANNOTATION_BOXED);
@@ -290,6 +310,30 @@ void Editor::ShowEmpty() {
 }
 
 void Editor::MarkSaved() { Call(SCI_SETSAVEPOINT); }
+
+void Editor::ReloadText(const std::wstring& textLF) {
+    intptr_t caret = Call(SCI_GETCURRENTPOS), first = Call(SCI_GETFIRSTVISIBLELINE);
+    intptr_t line = Call(SCI_LINEFROMPOSITION, caret), col = caret - Call(SCI_POSITIONFROMLINE, line);
+    m_settingText = true;
+    Call(SCI_AUTOCCANCEL);
+    bool ro = Call(SCI_GETREADONLY) != 0;
+    Call(SCI_SETREADONLY, 0);
+    std::string u = WideToUtf8(textLF);
+    Call(SCI_BEGINUNDOACTION);
+    Call(SCI_SETTARGETRANGE, 0, Call(SCI_GETLENGTH));
+    Call(SCI_REPLACETARGET, (uintptr_t)u.size(), (intptr_t)u.c_str());
+    Call(SCI_ENDUNDOACTION);
+    Call(SCI_SETSAVEPOINT);
+    Call(SCI_SETREADONLY, ro);
+    intptr_t lines = Call(SCI_GETLINECOUNT);
+    if (line >= lines) line = lines - 1;
+    intptr_t pos = std::min<intptr_t>(Call(SCI_POSITIONFROMLINE, line) + col, Call(SCI_GETLINEENDPOSITION, line));
+    if (pos < Call(SCI_GETLENGTH)) pos = Call(SCI_POSITIONBEFORE, Call(SCI_POSITIONAFTER, pos));  // not inside a UTF-8 sequence
+    Call(SCI_SETSEL, pos, pos);
+    Call(SCI_SETFIRSTVISIBLELINE, first);
+    m_settingText = false;
+    UpdateMargins();
+}
 
 Editor::ViewState Editor::GetViewState() {
     ViewState v;
@@ -709,7 +753,16 @@ int Editor::ReplaceAll(const std::wstring& what, const std::wstring& with, bool 
 
 // ------------------------------------------------------------------ completion
 
-void Editor::ShowCompletion(bool explicitRequest) { UpdateCompletion(explicitRequest); }
+void Editor::ShowCompletion(bool explicitRequest) {
+    // Ctrl+Space while the list is open shows / hides the details panel beside it
+    if (explicitRequest && Call(SCI_AUTOCACTIVE)) {
+        m_showDetails = !m_showDetails;
+        if (m_showDetails) UpdateListDetail();
+        else HideDetail();
+        return;
+    }
+    UpdateCompletion(explicitRequest);
+}
 
 // Name part of a command spec: "section*{#}" -> "section*", "left(" -> "left".
 static std::wstring SpecName(const std::wstring& s) {
@@ -761,7 +814,11 @@ void Editor::UpdateCompletion(bool explicitRequest) {
     // \command being typed
     static const std::wregex reCmd(LR"(\\([A-Za-z]+)$)");
     // inside the {...} argument of \command[opt]{...
-    static const std::wregex reArg(LR"(\\([A-Za-z]+\*?)\s*(?:\[[^\]]*\]\s*)*\{([^{}\\]*)$)");
+    // (...) groups too: \setmathsfont(Digits,Latin)[opt]{...
+    static const std::wregex reArg(LR"(\\([A-Za-z]+\*?)\s*(?:(?:\[[^\]]*\]|\([^()]*\))\s*)*\{([^{}\\]*)$)");
+    // font argument of \newfontfamily\name[opt]{..., \newfontfamily{\name}{... or \babelfont[lang]{rm}{...
+    static const std::wregex reFontDef(
+        LR"(\\([A-Za-z]+)\s*(?:\[[^\]]*\]\s*)*(?:\{\s*\\?[A-Za-z@]+\s*\}|\\[A-Za-z@]+)\s*(?:\[[^\]]*\]\s*)*\{([^{}\\]*)$)");
     // plain word before the caret (explicit Ctrl+Space only)
     static const std::wregex reWord(LR"(([\w가-힣]+)$)");
 
@@ -774,12 +831,14 @@ void Editor::UpdateCompletion(bool explicitRequest) {
     std::wstring before = Utf8ToWide(Range(lineStart, pos));
     std::wsmatch m;
     std::wstring typed;
+    bool fontDef = false;
     m_items.clear();
     auto self = [](const std::wstring& s) { return s; };
 
     if (std::regex_search(before, m, reCmd)) {
         // the project's own \newcommand definitions first, then built-ins, then other commands it uses
         typed = m[1].str();
+        m_compCmd.clear();
         std::vector<std::wstring> cmds;
         std::set<std::wstring> known;
         auto add = [&](const std::wstring& c) {
@@ -797,8 +856,14 @@ void Editor::UpdateCompletion(bool explicitRequest) {
             return s.substr(0, i);
         };
         for (auto& c : Rank(cmds, typed, key)) AddCommandItem(m_items, c);
-    } else if (std::regex_search(before, m, reArg)) {
+    } else if ((fontDef = std::regex_search(before, m, reFontDef) && IsFontFamilyDef(m[1].str())) ||
+               std::regex_search(before, m, reArg)) {
         std::wstring cmd = m[1].str(), inner = m[2].str();
+        // \newfontfamily{ ... / \babelfont{ ...: this argument is a new command's name or a family, not a font
+        bool nameArg = !fontDef && IsFontFamilyDef(cmd);
+        if (nameArg)
+            for (auto& v : Rank(ArgumentValues(cmd), typed, self)) m_items.push_back({v, v, -1, 2});
+        m_compCmd = cmd;
         // comma-separated lists (\usepackage{a,b}, \cite{x,y}): complete the last entry
         size_t comma = inner.find_last_of(L',');
         typed = comma == std::wstring::npos ? inner : inner.substr(comma + 1);
@@ -817,12 +882,13 @@ void Editor::UpdateCompletion(bool explicitRequest) {
                 for (auto& e : getDocumentSymbols().environments)
                     if (seen.insert(e).second) envs.push_back(e);
             for (auto& e : Rank(envs, typed, self)) m_items.push_back({e, e, -1, cmd == L"begin" ? 1 : 3});
-        } else if (getArgumentItems) {
+        } else if (getArgumentItems && !nameArg) {
             for (auto& v : Rank(getArgumentItems(cmd), typed, self)) m_items.push_back({v, v, -1, 2});
         }
     } else if (explicitRequest && std::regex_search(before, m, reWord)) {
         // Ctrl+Space on an ordinary word: words already used in this document
         typed = m[1].str();
+        m_compCmd.clear();
         std::wstring text = GetText();
         std::set<std::wstring> words;
         static const std::wregex reAll(LR"([\w가-힣]{3,})");
@@ -859,6 +925,7 @@ void Editor::UpdateCompletion(bool explicitRequest) {
         list += WideToUtf8(m_items[i].display);
     }
     Call(SCI_AUTOCSHOW, typedU.size(), (intptr_t)list.c_str());
+    UpdateListDetail();
 }
 
 static void AddCommandItem(std::vector<Editor::Completion>& items, const std::wstring& spec) {
@@ -903,6 +970,306 @@ void Editor::AcceptCompletion(int index) {
                                              : (intptr_t)ins.size());
     }
     Call(SCI_SETSEL, caret, caret);
+}
+
+// ------------------------------------------------------------------ old Hangul syllables
+
+// Grapheme-cluster rules (UAX #29) for Hangul jamo sequences, tone marks and combining marks.
+enum { GC_OTHER, GC_L, GC_V, GC_T, GC_LV, GC_LVT, GC_EXTEND };
+
+static int ClusterClass(unsigned cp) {
+    if ((cp >= 0x1100 && cp <= 0x115F) || (cp >= 0xA960 && cp <= 0xA97C)) return GC_L;   // 초성
+    if ((cp >= 0x1160 && cp <= 0x11A7) || (cp >= 0xD7B0 && cp <= 0xD7C6)) return GC_V;   // 중성
+    if ((cp >= 0x11A8 && cp <= 0x11FF) || (cp >= 0xD7CB && cp <= 0xD7FB)) return GC_T;   // 종성
+    if (cp >= 0xAC00 && cp <= 0xD7A3) return (cp - 0xAC00) % 28 == 0 ? GC_LV : GC_LVT;  // 완성형
+    if (cp == 0x302E || cp == 0x302F ||                                                 // 방점
+        (cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x1AB0 && cp <= 0x1AFF) || (cp >= 0x1DC0 && cp <= 0x1DFF) ||
+        (cp >= 0x20D0 && cp <= 0x20FF) || (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0xFE20 && cp <= 0xFE2F) ||
+        cp == 0x200D)
+        return GC_EXTEND;
+    return GC_OTHER;
+}
+
+static bool NoBreak(int a, int b) {
+    if (b == GC_EXTEND) return true;
+    if (a == GC_L) return b == GC_L || b == GC_V || b == GC_LV || b == GC_LVT;
+    if (a == GC_LV || a == GC_V) return b == GC_V || b == GC_T;
+    if (a == GC_LVT || a == GC_T) return b == GC_T;
+    return false;
+}
+
+// Document positions of the syllable boundaries in `line`, including its start and end.
+std::vector<intptr_t> Editor::ClusterBounds(intptr_t line) {
+    intptr_t ls = Call(SCI_POSITIONFROMLINE, line), le = Call(SCI_GETLINEENDPOSITION, line);
+    std::string s = Range(ls, le);
+    std::vector<intptr_t> b = {ls};
+    int prev = -1;
+    size_t i = 0;
+    while (i < s.size()) {
+        unsigned char c = (unsigned char)s[i];
+        unsigned cp = c;
+        size_t n = 1;
+        if (c >= 0xF0) { cp = c & 0x07; n = 4; }
+        else if (c >= 0xE0) { cp = c & 0x0F; n = 3; }
+        else if (c >= 0xC0) { cp = c & 0x1F; n = 2; }
+        if (i + n > s.size()) n = 1;
+        for (size_t k = 1; k < n; k++) cp = (cp << 6) | ((unsigned char)s[i + k] & 0x3F);
+        int cls = n == 1 && c >= 0x80 ? GC_OTHER : ClusterClass(cp);
+        if (prev >= 0 && !NoBreak(prev, cls)) b.push_back(ls + (intptr_t)i);
+        prev = cls;
+        i += n;
+    }
+    if (b.back() != le) b.push_back(le);
+    return b;
+}
+
+intptr_t Editor::ClusterStep(intptr_t pos, int dir) {
+    std::vector<intptr_t> b = ClusterBounds(Call(SCI_LINEFROMPOSITION, pos));
+    if (dir > 0) {
+        for (intptr_t x : b)
+            if (x > pos) return x;
+    } else {
+        for (size_t k = b.size(); k-- > 0;)
+            if (b[k] < pos) return b[k];
+    }
+    return -1;  // at the line's edge: Scintilla moves to the next / previous line itself
+}
+
+// Left / Right (with or without Shift) and Delete over a jamo syllable. Returns false to let
+// Scintilla handle the key as usual (ordinary characters, line ends, multiple or rectangular selections).
+bool Editor::HandleClusterKey(WPARAM vk) {
+    if (vk != VK_LEFT && vk != VK_RIGHT && vk != VK_DELETE) return false;
+    bool shift = GetKeyState(VK_SHIFT) < 0;
+    if (GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0 || Call(SCI_AUTOCACTIVE) ||
+        Call(SCI_GETSELECTIONS) != 1 || Call(SCI_GETSELECTIONMODE) != SC_SEL_STREAM)
+        return false;
+    intptr_t caret = Call(SCI_GETCURRENTPOS), anchor = Call(SCI_GETANCHOR);
+    if (vk == VK_DELETE) {
+        if (shift || caret != anchor || Call(SCI_GETREADONLY)) return false;
+        intptr_t next = ClusterStep(caret, 1);
+        if (next < 0 || next == Call(SCI_POSITIONAFTER, caret)) return false;
+        Call(SCI_DELETERANGE, caret, next - caret);
+        return true;
+    }
+    if (!shift && caret != anchor) return false;  // collapsing a selection
+    int dir = vk == VK_RIGHT ? 1 : -1;
+    intptr_t to = ClusterStep(caret, dir);
+    intptr_t def = dir > 0 ? Call(SCI_POSITIONAFTER, caret) : Call(SCI_POSITIONBEFORE, caret);
+    if (to < 0 || to == def) return false;
+    // Step with Scintilla's own commands rather than setting the position: they show the caret at once
+    // and restart its blink timer (SCI_SETEMPTYSELECTION does not, so the caret could stay hidden for the
+    // rest of its blink-off phase and the move looked slow).
+    unsigned cmd = dir > 0 ? (shift ? SCI_CHARRIGHTEXTEND : SCI_CHARRIGHT) : (shift ? SCI_CHARLEFTEXTEND : SCI_CHARLEFT);
+    for (int guard = 0; guard < 64 && Call(SCI_GETCURRENTPOS) != to; guard++) Call(cmd);
+    return true;
+}
+
+// After a click, drag or Up/Down, move a caret that landed between the jamo of a syllable to the
+// nearer edge of that syllable.
+void Editor::SnapCaret(int x) {
+    if (Call(SCI_GETSELECTIONS) != 1 || Call(SCI_GETSELECTIONMODE) != SC_SEL_STREAM) return;
+    intptr_t caret = Call(SCI_GETCURRENTPOS), anchor = Call(SCI_GETANCHOR);
+    std::vector<intptr_t> b = ClusterBounds(Call(SCI_LINEFROMPOSITION, caret));
+    intptr_t s = -1, e = -1;
+    for (intptr_t v : b) {
+        if (v == caret) return;  // already on a boundary
+        if (v < caret) s = v;
+        else if (e < 0) e = v;
+    }
+    if (s < 0 || e < 0) return;
+    if (x == INT_MIN) x = (int)Call(SCI_POINTXFROMPOSITION, 0, caret);
+    int xs = (int)Call(SCI_POINTXFROMPOSITION, 0, s), xe = (int)Call(SCI_POINTXFROMPOSITION, 0, e);
+    intptr_t to = std::abs(x - xs) <= std::abs(xe - x) ? s : e;
+    // Scintilla has just shown the caret for the click / Up / Down, so setting the position keeps it
+    // visible, and unlike SCI_CHARLEFT/RIGHT it keeps the column remembered for further Up / Down.
+    if (caret == anchor) Call(SCI_SETEMPTYSELECTION, to);
+    else Call(SCI_SETCURRENTPOS, to);
+}
+
+LRESULT CALLBACK Editor::SciSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR ref) {
+    Editor* self = (Editor*)ref;
+    switch (msg) {
+    case WM_KEYDOWN:
+        if ((wp == VK_LEFT || wp == VK_RIGHT || wp == VK_DELETE) && self->HandleClusterKey(wp)) return 0;
+        if (wp == VK_UP || wp == VK_DOWN || wp == VK_PRIOR || wp == VK_NEXT) {
+            LRESULT r = DefSubclassProc(h, msg, wp, lp);
+            if (!self->Call(SCI_AUTOCACTIVE)) self->SnapCaret(INT_MIN);
+            return r;
+        }
+        break;
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONUP: {
+        LRESULT r = DefSubclassProc(h, msg, wp, lp);
+        self->SnapCaret((short)LOWORD(lp));
+        return r;
+    }
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(h, SciSubclass, 1);
+        break;
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+
+// ------------------------------------------------------------------ details popup
+
+static Detail FromEntry(const DocEntry& e, bool kernelNote) {
+    Detail d;
+    d.title = e.usage;
+    d.glyph = e.glyph;
+    d.body = e.desc;
+    d.example = e.example;
+    if (!e.package.empty()) d.note = L"필요한 패키지: " + e.package;
+    else if (kernelNote) d.note = L"LaTeX 기본 명령 — 패키지 없이 쓸 수 있습니다";
+    return d;
+}
+
+// kind 0 = \command, 1 = environment, 2 = argument value of \cmd{...}
+bool Editor::DetailFor(int kind, const std::wstring& rawCmd, const std::wstring& value, Detail& out) {
+    if (value.empty()) return false;
+    DocEntry e;
+    if (kind == 0) {
+        if (getProjectDetail && getProjectDetail(0, L"", value, out)) return true;
+        std::wstring name = value;
+        if (LookupCommand(name, e) || (name.back() == L'*' && LookupCommand(name.substr(0, name.size() - 1), e))) {
+            out = FromEntry(e, true);
+            return true;
+        }
+        return false;
+    }
+    if (kind == 1) {
+        if (getProjectDetail && getProjectDetail(1, L"", value, out)) return true;
+        if (!LookupEnvironment(value, e)) return false;
+        out = FromEntry(e, true);
+        return true;
+    }
+    std::wstring cmd = rawCmd;
+    if (!cmd.empty() && cmd.back() == L'*') cmd.pop_back();
+    if (cmd == L"begin" || cmd == L"end") return DetailFor(1, L"", value, out);
+    auto named = [&](bool found, const wchar_t* what) {
+        if (!found) return false;
+        out = Detail{};
+        out.title = std::wstring(L"\\") + what + L"{" + value + L"}";
+        out.body = e.desc;
+        return true;
+    };
+    if ((cmd == L"usepackage" || cmd == L"RequirePackage") && named(LookupPackage(value, e), L"usepackage")) return true;
+    if ((cmd == L"documentclass" || cmd == L"LoadClass") && named(LookupClass(value, e), L"documentclass")) return true;
+    if (cmd == L"bibliographystyle" && named(LookupBibStyle(value, e), L"bibliographystyle")) return true;
+    if (LookupArgumentValue(cmd == L"thispagestyle" ? L"pagestyle" : cmd, value, e)) {
+        out = FromEntry(e, false);
+        out.title = L"\\" + cmd + L"{" + value + L"}";
+        return true;
+    }
+    return getProjectDetail && getProjectDetail(2, cmd, value, out);
+}
+
+// The completion list window Scintilla shows (a popup of class "ListBoxX" on this thread).
+static HWND FindCompletionList() {
+    HWND found = nullptr;
+    EnumThreadWindows(GetCurrentThreadId(), [](HWND w, LPARAM p) -> BOOL {
+        wchar_t cls[32];
+        if (IsWindowVisible(w) && GetClassNameW(w, cls, 32) && wcscmp(cls, L"ListBoxX") == 0) {
+            *(HWND*)p = w;
+            return FALSE;
+        }
+        return TRUE;
+    }, (LPARAM)&found);
+    return found;
+}
+
+void Editor::UpdateListDetail() {
+    if (!m_showDetails || !Call(SCI_AUTOCACTIVE)) {
+        if (m_detailMode == 1) HideDetail();
+        return;
+    }
+    int idx = (int)Call(SCI_AUTOCGETCURRENT);
+    HWND list = FindCompletionList();
+    Detail d;
+    bool ok = false;
+    if (list && idx >= 0 && idx < (int)m_items.size()) {
+        const Completion& it = m_items[idx];
+        if (it.kind == 0) ok = DetailFor(0, L"", SpecName(it.insert), d);
+        else if (it.kind == 1 || it.kind == 3) ok = DetailFor(1, L"", it.insert, d);
+        else if (!m_compCmd.empty()) ok = DetailFor(2, m_compCmd, it.insert, d);
+    }
+    if (!ok) {
+        HideDetail();
+        return;
+    }
+    RECT rc;
+    GetWindowRect(list, &rc);
+    m_detail.Show(m_sci, d, rc, true, L"Ctrl+Space: 설명 숨기기 / 보이기");
+    m_detailMode = 1;
+    SetTimer(m_hwnd, TIMER_DETAIL, 150, nullptr);
+}
+
+void Editor::ShowHoverDetail(intptr_t pos) {
+    intptr_t line = Call(SCI_LINEFROMPOSITION, pos);
+    intptr_t ls = Call(SCI_POSITIONFROMLINE, line), le = Call(SCI_GETLINEENDPOSITION, line);
+    std::wstring text = Utf8ToWide(Range(ls, le));
+    size_t col = Utf8ToWide(Range(ls, pos)).size();
+    // ignore comments
+    for (size_t i = 0; i < text.size() && i <= col; i++)
+        if (text[i] == L'%' && (i == 0 || text[i - 1] != L'\\')) return;
+
+    Detail d;
+    bool ok = false;
+    size_t tokenStart = 0;
+    static const std::wregex reCmd(LR"(\\([A-Za-z@]+\*?))");
+    static const std::wregex reArg(LR"(\\([A-Za-z]+\*?)\s*(?:(?:\[[^\]]*\]|\([^()]*\))\s*)*\{([^{}\\]*)\})");
+    static const std::wregex reFontDef(
+        LR"(\\([A-Za-z]+)\s*(?:\[[^\]]*\]\s*)*(?:\{\s*\\?[A-Za-z@]+\s*\}|\\[A-Za-z@]+)\s*(?:\[[^\]]*\]\s*)*\{([^{}\\]*)\})");
+    for (std::wsregex_iterator it(text.begin(), text.end(), reCmd), e; it != e && !ok; ++it) {
+        size_t s = it->position(0), en = s + it->length(0);
+        if (col < s || col >= en) continue;
+        std::wstring name = (*it)[1].str();
+        tokenStart = s;
+        if (name == L"begin" || name == L"end") {
+            // \begin{name}: describe the environment
+            size_t b = en;
+            if (b < text.size() && text[b] == L'{') {
+                size_t c = text.find(L'}', b);
+                if (c != std::wstring::npos) ok = DetailFor(1, L"", text.substr(b + 1, c - b - 1), d);
+            }
+        }
+        if (!ok) ok = DetailFor(0, L"", name, d);
+    }
+    // \newfontfamily\name{font}: the font, under the defining command (not \name)
+    for (std::wsregex_iterator it(text.begin(), text.end(), reFontDef), e; it != e && !ok; ++it) {
+        size_t s = it->position(2), en = s + it->length(2);
+        if (col < s || col >= en || !IsFontFamilyDef((*it)[1].str())) continue;
+        std::wstring item = Trim(text.substr(s, en - s));
+        if (item.empty()) continue;
+        tokenStart = text.find(item, s);
+        ok = DetailFor(2, (*it)[1].str(), item, d);
+    }
+    for (std::wsregex_iterator it(text.begin(), text.end(), reArg), e; it != e && !ok; ++it) {
+        size_t s = it->position(2), en = s + it->length(2);
+        if (col < s || col >= en) continue;
+        // the comma-separated entry under the mouse
+        size_t a = text.rfind(L',', col);
+        a = (a == std::wstring::npos || a < s) ? s : a + 1;
+        size_t b = text.find(L',', col);
+        if (b == std::wstring::npos || b > en) b = en;
+        std::wstring item = Trim(text.substr(a, b - a));
+        if (item.empty()) continue;
+        tokenStart = text.find(item, a);
+        ok = DetailFor(2, (*it)[1].str(), item, d);
+    }
+    if (!ok) return;
+    intptr_t p = ls + (intptr_t)WideToUtf8(text.substr(0, tokenStart)).size();
+    POINT pt = {(LONG)Call(SCI_POINTXFROMPOSITION, 0, p), (LONG)Call(SCI_POINTYFROMPOSITION, 0, p)};
+    ClientToScreen(m_sci, &pt);
+    RECT anchor = {pt.x, pt.y, pt.x, pt.y + (LONG)Call(SCI_TEXTHEIGHT, line)};
+    m_detail.Show(m_sci, d, anchor, false, L"");
+    m_detailMode = 2;
+    KillTimer(m_hwnd, TIMER_DETAIL);
+}
+
+void Editor::HideDetail() {
+    m_detail.Hide();
+    m_detailMode = 0;
+    KillTimer(m_hwnd, TIMER_DETAIL);
 }
 
 // ------------------------------------------------------------------ messages
@@ -958,6 +1325,7 @@ void Editor::OnNotify(void* p) {
         }
         break;
     case SCN_UPDATEUI:
+        if ((n->updated & (SC_UPDATE_V_SCROLL | SC_UPDATE_H_SCROLL)) && m_detailMode == 2) HideDetail();
         if (n->updated & (SC_UPDATE_SELECTION | SC_UPDATE_CONTENT)) {
             UpdateBraces();
             if (onCaretMove) onCaretMove();
@@ -965,6 +1333,8 @@ void Editor::OnNotify(void* p) {
         break;
     case SCN_CHARADDED: {
         int ch = n->ch;
+        m_lastTyped = GetTickCount();
+        if (m_detailMode == 2) HideDetail();
         if (ch == '\n') {
             AutoIndent();
         } else if (IsAsciiAlpha(ch) || ch == '{' || ch == ',') {
@@ -981,9 +1351,27 @@ void Editor::OnNotify(void* p) {
         // Do our own insertion (cursor placement, \end{...}) instead of Scintilla's plain text insert.
         int idx = (int)Call(SCI_AUTOCGETCURRENT);
         Call(SCI_AUTOCCANCEL);
+        HideDetail();
         PostMessageW(m_hwnd, WM_APP_ACCEPT, (WPARAM)idx, 0);
         break;
     }
+    case SCN_AUTOCSELECTIONCHANGE:
+        UpdateListDetail();
+        break;
+    case SCN_AUTOCCANCELLED:
+    case SCN_FOCUSOUT:
+        HideDetail();
+        break;
+    case SCN_DWELLSTART:
+        if (n->position >= 0 && !Call(SCI_AUTOCACTIVE) && GetTickCount() - m_lastTyped > 1500) {
+            // only when the mouse is really over the visible editor (not over another window covering it)
+            POINT cur;
+            if (GetCursorPos(&cur) && WindowFromPoint(cur) == m_sci) ShowHoverDetail(n->position);
+        }
+        break;
+    case SCN_DWELLEND:
+        if (m_detailMode == 2) HideDetail();
+        break;
     case SCN_ZOOM:
         UpdateMargins();
         break;
@@ -1022,6 +1410,8 @@ LRESULT Editor::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == TIMER_FLASH) {
             KillTimer(m_hwnd, TIMER_FLASH);
             Call(SCI_MARKERDELETEALL, MARK_FLASH);
+        } else if (wp == TIMER_DETAIL) {
+            if (m_detailMode != 1 || !Call(SCI_AUTOCACTIVE)) HideDetail();
         }
         return 0;
     case WM_DPICHANGED_AFTERPARENT:
