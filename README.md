@@ -12,6 +12,7 @@
 3. exe 옆의 `workspace` 폴더 (저장소에는 빈 폴더로 올라가 있습니다 — 사이드바의 + 버튼이나 Ctrl+N으로 새 문서를 만드세요)
 
 파일 → 작업 폴더 열기(Ctrl+O)로 바꿀 수 있고, 폴더를 창에 끌어다 놓아도 됩니다.
+파일(.tex, .bib, 그림 등)을 끌어다 놓으면 작업 폴더로 복사됩니다(아래 '파일 끌어다 놓기').
 
 ## 빌드
 
@@ -48,7 +49,11 @@ build.cmd
   - `\begin{` / `\end{`: 환경 약 80개 + `\newtheorem`·`\newenvironment`, `\end{`는 지금 열린 환경을 맨 위에
   - 인자: `\ref{}` 레이블, `\cite{}` .bib 키, `\usepackage{}`·`\documentclass{}`·`\bibliographystyle{}`
     (TeX Live에 설치된 전체 목록), `\input{}`·`\includegraphics{}`·`\bibliography{}` 작업 폴더 파일,
-    `\setmainhangulfont{}` 등 설치된 글꼴, `\textcolor{}` 색 이름, `\usetheme{}`, `\usetikzlibrary{}` 등
+    설치된 글꼴, `\textcolor{}` 색 이름, `\usetheme{}`, `\usetikzlibrary{}` 등
+  - 글꼴 인자는 TeX Live의 글꼴 명령 전체에서 완성됩니다: fontspec(`\setmainfont`, `\newfontfamily\이름{}` …),
+    unicode-math(`\setmathfont`), mathspec(`\setmathsfont(Digits,Latin){}`), babel(`\babelfont{rm}{}` — 첫 인자는
+    rm/sf/tt 목록), kotex(`\setmainhangulfont`, `\setmainhanjafont`, `\hangulfontspec` …), xeCJK·ctex(`\setCJKmainfont` …),
+    luatexja·zxjatype(`\setmainjfont`, `\setjamainfont` …). 글꼴을 설치하거나 지우면 목록이 바로 갱신됩니다
   - Ctrl+Space: 일반 단어도 문서에 나온 단어로 완성
 - 자세히 보기: 자동 완성 목록 옆에 고른 항목의 사용법·설명·예시·필요한 패키지를 보여 줍니다
   (목록이 열린 상태에서 Ctrl+Space로 숨기기/보이기). 원고의 명령이나 인자 위에 마우스를 잠시 올려도 같은 설명이 뜹니다.
@@ -67,6 +72,11 @@ build.cmd
 - PDF 미리보기: 확대/축소(Ctrl+휠), 폭 맞춤, 끌어서 이동, 다시 컴파일해도 위치 유지
 - SyncTeX: PDF 더블클릭 → 원고 위치, Ctrl+J → PDF 위치 강조
 - 개요(절 목록), 여러 파일 문서, 그림 추가(images/ 폴더로 복사)
+- 파일 끌어다 놓기: 파일 목록의 폴더(또는 그 안의 파일) 위에 놓으면 그 폴더로 복사합니다. 다른 곳에 놓으면
+  작업 폴더에 같은 이름의 파일이 하나 있을 때 그 파일을 덮어쓰고, 없으면 그림은 images/, 원고는 맨 위 폴더로 복사합니다
+- 다른 프로그램에서 바뀐 파일 다시 불러오기: 작업 폴더를 지켜보다가 탐색기·다른 편집기 등에서 바뀐 파일을
+  자동으로 다시 불러옵니다(커서·스크롤 유지, Ctrl+Z로 이전 내용 복구). 저장하지 않은 수정이 있는 파일이면 먼저 묻고,
+  새로 생기거나 지워진 파일은 파일 목록에 바로 반영됩니다. 컴파일 결과가 쓰이는 `.build` 폴더는 무시합니다
 
 ## 단축키
 
